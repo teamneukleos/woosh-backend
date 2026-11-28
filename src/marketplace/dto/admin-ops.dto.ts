@@ -1,12 +1,18 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsIn,
+  IsOptional,
+  IsString,
+  MaxLength,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { CreateProspectDto } from '../../creator/dto/create-prospect.dto';
+import { OUTREACH_CHANNELS, type OutreachChannel } from '../outreach';
 
 export class VerifyOrganisationDto {
   @ApiProperty({ example: true })
@@ -27,4 +33,30 @@ export class SeedProspectsDto {
   @ValidateNested({ each: true })
   @Type(() => CreateProspectDto)
   rows!: CreateProspectDto[];
+}
+
+export class UpdateInviteOutreachDto {
+  @ApiProperty({
+    example: true,
+    description:
+      'true once an admin has actually contacted the creator; false undoes that.',
+  })
+  @IsBoolean()
+  contacted!: boolean;
+
+  @ApiPropertyOptional({
+    enum: OUTREACH_CHANNELS,
+    description: 'Required when contacted is true.',
+  })
+  @ValidateIf((body: UpdateInviteOutreachDto) => body.contacted === true)
+  @IsIn(OUTREACH_CHANNELS)
+  channel?: OutreachChannel;
+
+  @ApiPropertyOptional({
+    description: 'Internal ops note, e.g. which Woosh account sent the DM.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
 }

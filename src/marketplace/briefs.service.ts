@@ -15,7 +15,7 @@ import {
   SocialChannel,
 } from '@prisma/client';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { hashToken, newOpaqueToken } from '../common/crypto/tokens';
+import { issueClaimToken, recoverClaimToken } from '../creator/claim-link';
 import { MailService } from '../mail/mail.service';
 import { claimInviteMessage } from '../mail/templates';
 import { asNumber } from '../common/fees';
@@ -24,7 +24,20 @@ import { automatedBriefChecks, moderationPath } from '../common/trust';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  EMAIL_AUDIT_ACTION,
+  deriveOutreach,
+  hasContactEmail,
+  loadOutreachEvents,
+  type EmailResult,
+} from './outreach';
 import type { CreateBriefDto } from './dto/create-brief.dto';
+
+/** How a brief invitation reached (or will reach) the creator. */
+export type InviteDelivery =
+  | { channel: 'IN_APP'; status: 'sent' }
+  | { channel: 'EMAIL'; status: EmailResult }
+  | { channel: 'ADMIN_OUTREACH'; status: 'pending' };
 
 @Injectable()
 export class BriefsService {
@@ -260,7 +273,15 @@ export class BriefsService {
               : undefined,
           include: {
             creator: { select: { id: true, displayName: true } },
-            prospect: { select: { id: true, handle: true, displayName: true } },
+            prospect: {
+              select: {
+                id: true,
+                handle: true,
+                displayName: true,
+                status: true,
+                contactEmail: true,
+              },
+            },
           },
           orderBy: { createdAt: 'desc' },
         },
@@ -277,10 +298,47 @@ export class BriefsService {
         },
       },
     });
+    // Brand view: outreach state for invitations to unclaimed prospects. The prospect's
+    // contact email only decides the state and is never returned.
+    const prospectInviteIds = brandAccess
+      ? brief.invitations.filter((row) => row.prospectId).map((row) => row.id)
+      : [];
+    const outreachEvents = await loadOutreachEvents(
+      this.prisma,
+      prospectInviteIds,
+    );
+    const invitations = brief.invitations.map(({ prospect, ...row }) => {
+      const presentedProspect = prospect
+        ? {
+            id: prospect.id,
+            handle: prospect.handle,
+            displayName: prospect.displayName,
+          }
+        : null;
+      if (!brandAccess || !row.prospectId) {
+        return { ...row, prospect: presentedProspect };
+      }
+      const outreach = deriveOutreach({
+        claimed:
+          Boolean(row.creatorProfileId) ||
+          prospect?.status === ProspectStatus.CLAIMED,
+        hasEmail: hasContactEmail(prospect),
+        events: outreachEvents.get(row.id),
+      });
+      return {
+        ...row,
+        prospect: presentedProspect,
+        outreach: {
+          state: outreach.state,
+          reason: outreach.reason,
+          contactedAt: outreach.contactedAt,
+        },
+      };
+    });
     return {
       ...this.presentBrief(brief),
       brand: brief.brand,
-      invitations: brief.invitations,
+      invitations,
       applications: brief.applications.map((application) => ({
         ...application,
         proposedRate: asNumber(application.proposedRate),
@@ -392,7 +450,7 @@ export class BriefsService {
     userId: string,
     briefId: string,
     input: { creatorProfileId?: string; prospectId?: string; message?: string },
-  ): Promise<BriefInvitation> {
+  ): Promise<BriefInvitation & { delivery: InviteDelivery }> {
     const creatorProfileId = input.creatorProfileId?.trim();
     const prospectId = input.prospectId?.trim();
     if (!creatorProfileId && !prospectId) {
@@ -431,7 +489,7 @@ export class BriefsService {
         dedupeKey: `brief-invited:${invite.id}`,
       });
       await this.audit(userId, 'brief.invite', 'BriefInvitation', invite.id);
-      return invite;
+      return { ...invite, delivery: { channel: 'IN_APP', status: 'sent' } };
     }
 
     const prospect = await this.prisma.creatorProspect.findUnique({
@@ -462,9 +520,6 @@ export class BriefsService {
           },
         });
 
-    const raw = newOpaqueToken();
-    const expires = new Date();
-    expires.setDate(expires.getDate() + 14);
     const openInterest = await this.prisma.brandInterest.findFirst({
       where: {
         brandId: brief.brandId,
@@ -473,14 +528,26 @@ export class BriefsService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    // Keep a link that still works and can be rebuilt, so a re-invite never breaks a
+    // link Woosh already emailed or an admin already sent. Expired links, and older
+    // random links that cannot be rebuilt, get a new one as before.
+    const reusable =
+      openInterest && openInterest.claimTokenExpiresAt > new Date()
+        ? recoverClaimToken(openInterest)
+        : null;
+    const issued = reusable
+      ? null
+      : issueClaimToken(brief.brandId, prospectId!);
+    const raw = reusable ?? issued!.raw;
     if (openInterest) {
       await this.prisma.brandInterest.update({
         where: { id: openInterest.id },
         data: {
           message: input.message,
-          claimToken: hashToken(raw),
-          claimTokenExpiresAt: expires,
           status: 'INVITED',
+          ...(issued
+            ? { claimToken: issued.hash, claimTokenExpiresAt: issued.expiresAt }
+            : {}),
         },
       });
     } else {
@@ -490,8 +557,8 @@ export class BriefsService {
           prospectId,
           message: input.message,
           status: 'INVITED',
-          claimToken: hashToken(raw),
-          claimTokenExpiresAt: expires,
+          claimToken: issued!.hash,
+          claimTokenExpiresAt: issued!.expiresAt,
           createdById: userId,
         },
       });
@@ -503,24 +570,41 @@ export class BriefsService {
       });
     }
 
+    await this.audit(userId, 'brief.invite', 'BriefInvitation', invite.id);
+
     const claimEmail = prospect.contactEmail?.trim().toLowerCase();
-    const href = this.mail.frontendUrl(`/claim/${raw}`);
-    if (claimEmail) {
-      await this.mail.sendBestEffort({
-        ...claimInviteMessage({
-          brandName: brief.brand.name,
-          handle: prospect.handle,
-          href,
-          note: input.message,
-          briefTitle: brief.title,
-          briefSummary: this.briefInviteCopy(brief, input.message),
-        }),
-        to: claimEmail,
-      });
+    if (!claimEmail) {
+      // No email to send to. Woosh admin contacts the creator from the ops outreach queue.
+      return {
+        ...invite,
+        delivery: { channel: 'ADMIN_OUTREACH', status: 'pending' },
+      };
     }
 
-    await this.audit(userId, 'brief.invite', 'BriefInvitation', invite.id);
-    return invite;
+    const href = this.mail.frontendUrl(`/claim/${raw}`);
+    const sent = await this.mail.sendBestEffort({
+      ...claimInviteMessage({
+        brandName: brief.brand.name,
+        handle: prospect.handle,
+        href,
+        note: input.message,
+        briefTitle: brief.title,
+        briefSummary: this.briefInviteCopy(brief, input.message),
+      }),
+      to: claimEmail,
+    });
+    // Only Resend accepting the request counts as sent; the console stub does not.
+    const result: EmailResult =
+      sent.provider === 'resend'
+        ? 'sent'
+        : sent.provider === 'console'
+          ? 'not_configured'
+          : 'failed';
+    await this.audit(userId, EMAIL_AUDIT_ACTION, 'BriefInvitation', invite.id, {
+      result,
+      ...(sent.provider === 'resend' ? { providerId: sent.id } : {}),
+    });
+    return { ...invite, delivery: { channel: 'EMAIL', status: result } };
   }
 
   private briefInviteCopy(
