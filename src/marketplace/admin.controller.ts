@@ -9,6 +9,7 @@ import { BriefsService } from './briefs.service';
 import {
   SeedProspectsDto,
   SetAdminDto,
+  UpdateInviteOutreachDto,
   VerifyOrganisationDto,
 } from './dto/admin-ops.dto';
 import { ModerationDecisionDto } from './dto/moderation.dto';
@@ -86,10 +87,41 @@ export class AdminController {
   @ApiOperation({
     summary: 'Recent brief invitations',
     description:
-      'Platform ops list so unclaimed handles can be reached manually (Instagram, email if stored).',
+      'Platform ops outreach queue. Unclaimed creators awaiting Woosh outreach come first, with their claim link and any stored contact details. Admin only.',
   })
   briefInvites(@CurrentUser() user: { id: string }) {
     return this.ops.listBriefInvites(user.id);
+  }
+
+  @Post('briefs/invites/:id/outreach')
+  @ApiOperation({
+    summary: 'Confirm (or undo) manual outreach to an unclaimed creator',
+    description:
+      'Records that a Woosh admin contacted the creator themselves (Instagram DM, text, email or another channel). Woosh sends nothing.',
+  })
+  updateInviteOutreach(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+    @Body() body: UpdateInviteOutreachDto,
+  ) {
+    return this.ops.updateInviteOutreach(user.id, id, {
+      contacted: body.contacted,
+      channel: body.channel,
+      note: body.note,
+    });
+  }
+
+  @Post('briefs/invites/:id/claim-link')
+  @ApiOperation({
+    summary: 'Issue a new shareable claim link for an invite',
+    description:
+      'Only for links that have expired, or older links that were never sent to an email-less creator. A link that still works is never replaced.',
+  })
+  renewInviteClaimLink(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+  ) {
+    return this.ops.renewInviteClaimLink(user.id, id);
   }
 
   @Get('organisations')
