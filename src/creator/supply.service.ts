@@ -43,6 +43,17 @@ type DiscoveryItem = {
   interested?: boolean;
 };
 
+const DEFAULT_SUGGESTION_LIMIT = 8;
+const MAX_SUGGESTION_LIMIT = 25;
+const CLAIMED_SUGGESTION_CANDIDATES = 50;
+
+function byFollowersDesc(
+  a: { followers: number | null },
+  b: { followers: number | null },
+) {
+  return (b.followers ?? -1) - (a.followers ?? -1);
+}
+
 @Injectable()
 export class SupplyService {
   private readonly logger = new Logger(SupplyService.name);
@@ -601,86 +612,144 @@ items.push(...claimedItems, ...prospectItems);
     };
   }
 
-  async searchDiscoverySuggestions(q: string) {
-  const query = q.trim();
+  /**
+   * Typeahead search for the discovery search box and the brief invite picker.
+   * Eligibility matches discovery exactly (see listClaimed / listProspects), so a
+   * suggestion is always a creator discovery could show. Claimed and unclaimed results
+   * share the limit (each side gets half, and spare slots go to the other side), and the
+   * combined list is ordered by followers.
+   */
+  async searchDiscoverySuggestions(q: string, limit = DEFAULT_SUGGESTION_LIMIT) {
+    const query = q.trim().replace(/^@+/, '').trim();
+    if (query.length < 2) return [];
+    const size = Math.min(
+      Math.max(Math.trunc(Number(limit)) || DEFAULT_SUGGESTION_LIMIT, 1),
+      MAX_SUGGESTION_LIMIT,
+    );
 
-  if (query.length < 2) return [];
-
-  const [claimed, prospects] = await Promise.all([
-    this.prisma.creatorProfile.findMany({
-      where: {
-        profileVisible: true,
-        marketplaceStatus: 'PUBLISHED',
-        socialAccounts: {
-          some: {
-            status: 'ACTIVE',
-          },
-        },
-        OR: [
-          { displayName: { contains: query, mode: 'insensitive' } },
-          {
-            socialAccounts: {
-              some: {
-                status: 'ACTIVE',
-                handle: { contains: query, mode: 'insensitive' },
-              },
+    const [claimedRows, prospectRows] = await Promise.all([
+      this.prisma.creatorProfile.findMany({
+        where: {
+          // Same eligibility as listClaimed.
+          profileVisible: true,
+          marketplaceStatus: 'PUBLISHED',
+          socialAccounts: {
+            some: {
+              status: 'ACTIVE',
+              snapshots: { some: { source: { not: 'manual_unverified' } } },
             },
           },
-        ],
-      },
-      select: {
-        id: true,
-        displayName: true,
-        socialAccounts: {
-          where: { status: 'ACTIVE' },
-          select: {
-            handle: true,
-            channel: true,
+          OR: [
+            { displayName: { contains: query, mode: 'insensitive' } },
+            {
+              socialAccounts: {
+                some: {
+                  status: 'ACTIVE',
+                  handle: { contains: query, mode: 'insensitive' },
+                },
+              },
+            },
+          ],
+        },
+        select: {
+          id: true,
+          displayName: true,
+          socialAccounts: {
+            where: { status: 'ACTIVE' },
+            select: {
+              handle: true,
+              channel: true,
+              snapshots: {
+                where: { source: { not: 'manual_unverified' } },
+                orderBy: { capturedAt: 'desc' as const },
+                take: 1,
+                select: { followers: true },
+              },
+            },
+            take: 3,
           },
-          take: 1,
         },
-      },
-      take: 8,
-    }),
-
-    this.prisma.creatorProspect.findMany({
-      where: {
-        status: {
-          in: [ProspectStatus.UNCLAIMED, ProspectStatus.CLAIM_PENDING],
+        orderBy: { updatedAt: 'desc' },
+        // Followers come from snapshots, so rank a bounded candidate set in memory.
+        take: CLAIMED_SUGGESTION_CANDIDATES,
+      }),
+      this.prisma.creatorProspect.findMany({
+        where: {
+          // Same eligibility as listProspects without filters.
+          status: { in: [ProspectStatus.UNCLAIMED, ProspectStatus.CLAIM_PENDING] },
+          graphStatus: 'ok',
+          followerEstimate: { not: null },
+          AND: [
+            { OR: [{ engagementRate: { gt: 0 } }, { averageLikes: { gt: 0 } }] },
+            {
+              OR: [
+                { handle: { contains: query, mode: 'insensitive' } },
+                { displayName: { contains: query, mode: 'insensitive' } },
+              ],
+            },
+          ],
         },
-        graphStatus: 'ok',
-        OR: [
-          { handle: { contains: query, mode: 'insensitive' } },
-          { displayName: { contains: query, mode: 'insensitive' } },
+        select: {
+          id: true,
+          handle: true,
+          displayName: true,
+          channel: true,
+          followerEstimate: true,
+          status: true,
+        },
+        orderBy: [
+          { followerEstimate: { sort: 'desc', nulls: 'last' } },
+          { updatedAt: 'desc' },
         ],
-      },
-      select: {
-        id: true,
-        handle: true,
-        displayName: true,
-        channel: true,
-      },
-      take: 8,
-    }),
-  ]);
+        take: size,
+      }),
+    ]);
 
-  return [
-    ...claimed.map((creator) => ({
-      id: creator.id,
-      type: 'claimed' as const,
-      displayName: creator.displayName,
-      handle: creator.socialAccounts[0]?.handle,
-      channel: creator.socialAccounts[0]?.channel,
-    })),
-    ...prospects.map((creator) => ({
-      id: creator.id,
+    const claimed = claimedRows
+      .map((creator) => {
+        // The primary account is the one with the most verified followers.
+        const accounts = creator.socialAccounts
+          .map((account) => ({
+            handle: account.handle,
+            channel: account.channel,
+            followers: account.snapshots[0]?.followers ?? null,
+          }))
+          .sort((a, b) => (b.followers ?? -1) - (a.followers ?? -1));
+        const primary = accounts[0];
+        return {
+          id: creator.id,
+          type: 'claimed' as const,
+          displayName: creator.displayName,
+          handle: primary?.handle,
+          channel: primary?.channel,
+          followers: primary?.followers ?? null,
+          metricsVerified: true,
+          status: 'CLAIMED',
+        };
+      })
+      .sort(byFollowersDesc);
+    const prospects = prospectRows.map((prospect) => ({
+      id: prospect.id,
       type: 'prospect' as const,
-      displayName: creator.displayName || `@${creator.handle}`,
-      handle: creator.handle,
-      channel: creator.channel,
-    })),
-  ].slice(0, 8);
-}
+      displayName: prospect.displayName || `@${prospect.handle}`,
+      handle: prospect.handle,
+      channel: prospect.channel,
+      followers: prospect.followerEstimate,
+      metricsVerified: false,
+      status: prospect.status as string,
+    }));
+
+    // Half each; whichever side has fewer matches gives its spare slots to the other.
+    const claimedShare = Math.min(
+      claimed.length,
+      Math.max(Math.ceil(size / 2), size - prospects.length),
+    );
+    const prospectShare = Math.min(prospects.length, size - claimedShare);
+    return [
+      ...claimed.slice(0, claimedShare),
+      ...prospects.slice(0, prospectShare),
+    ].sort(byFollowersDesc);
+  }
 
   private async listClaimed(filters: DiscoveryQueryDto, q?: string): Promise<DiscoveryItem[]> {
     const profiles = await this.prisma.creatorProfile.findMany({

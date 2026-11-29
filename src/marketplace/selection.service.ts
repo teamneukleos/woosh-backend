@@ -304,8 +304,11 @@ export class SelectionService {
         where: { id: application.briefId },
         data: {
           status:
-            application.brief.status === BriefStatus.CLOSED
-              ? BriefStatus.CLOSED
+            // Closed and paused (replaced) briefs keep their status while existing
+            // applicants are still accepted; only live briefs move to SELECTING.
+            application.brief.status === BriefStatus.CLOSED ||
+            application.brief.status === BriefStatus.PAUSED
+              ? application.brief.status
               : BriefStatus.SELECTING,
         },
       });

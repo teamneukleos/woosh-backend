@@ -21,6 +21,26 @@ describe('brief moderation policy', () => {
     ).toBe('auto_publish');
   });
 
+  it('always queues a replacement brief, even for an established verified organisation', () => {
+    expect(
+      moderationPath({
+        orgVerified: true,
+        isFirstCampaign: false,
+        rateAnomaly: false,
+        isReplacement: true,
+      }),
+    ).toBe('admin_review_queue');
+    // Policy and rate flags still take precedence.
+    expect(
+      moderationPath({
+        orgVerified: true,
+        isFirstCampaign: false,
+        rateAnomaly: true,
+        isReplacement: true,
+      }),
+    ).toBe('rate_anomaly_flag');
+  });
+
   it('flags prohibited categories and anomalous rates', () => {
     const prohibited = automatedBriefChecks({
       title: 'Casino launch',

@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   Param,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -16,6 +17,7 @@ import { WorkspaceGuard } from '../organisation/guards/workspace.guard';
 import { BriefsService } from './briefs.service';
 import { CreateBriefDto } from './dto/create-brief.dto';
 import { InviteToBriefDto } from './dto/invite-brief.dto';
+import { UpdateBriefDraftDto } from './dto/update-brief.dto';
 
 @ApiTags('briefs')
 @ApiBearerAuth('access-token')
@@ -73,12 +75,38 @@ export class BriefsController {
     return this.briefs.get(user.id, id);
   }
 
+  @Patch(':id')
+  @RequirePermission('briefs.manage')
+  @ApiOperation({
+    summary: 'Edit a draft brief',
+    description:
+      'DRAFT only. Published briefs are never edited: duplicate them instead. Only the fields sent change.',
+  })
+  updateDraft(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+    @Body() body: UpdateBriefDraftDto,
+  ) {
+    return this.briefs.updateDraft(user.id, id, body);
+  }
+
+  @Post(':id/duplicate')
+  @RequirePermission('briefs.manage')
+  @ApiOperation({
+    summary: 'Duplicate a published brief into a new draft replacement',
+    description:
+      'Copies the brief content only. Invitations, applications, offers and campaigns stay with the original, which is unchanged.',
+  })
+  duplicate(@CurrentUser() user: { id: string }, @Param('id') id: string) {
+    return this.briefs.duplicate(user.id, id);
+  }
+
   @Post(':id/publish')
   @RequirePermission('briefs.manage')
   @ApiOperation({
     summary: 'Publish a draft brief',
     description:
-      'First brief, unverified org, or flagged copy goes to PENDING_MODERATION. Established verified orgs auto-open.',
+      'First brief, unverified org, flagged copy, or a replacement goes to PENDING_MODERATION. Established verified orgs auto-open. Approving a replacement pauses the brief it replaces.',
   })
   publish(@CurrentUser() user: { id: string }, @Param('id') id: string) {
     return this.briefs.publish(user.id, id);
