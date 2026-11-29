@@ -9,10 +9,14 @@ export function moderationPath(input: {
   isFirstCampaign: boolean;
   rateAnomaly: boolean;
   prohibitedCategory?: boolean;
+  /** A replacement for a published brief always goes to admin review. */
+  isReplacement?: boolean;
 }): BriefModerationPath {
   if (input.prohibitedCategory) return 'policy_flag';
   if (input.rateAnomaly) return 'rate_anomaly_flag';
-  if (!input.orgVerified || input.isFirstCampaign) return 'admin_review_queue';
+  if (!input.orgVerified || input.isFirstCampaign || input.isReplacement) {
+    return 'admin_review_queue';
+  }
   return 'auto_publish';
 }
 

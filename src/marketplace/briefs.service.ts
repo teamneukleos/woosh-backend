@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -32,12 +33,41 @@ import {
   type EmailResult,
 } from './outreach';
 import type { CreateBriefDto } from './dto/create-brief.dto';
+import type { UpdateBriefDraftDto } from './dto/update-brief.dto';
 
 /** How a brief invitation reached (or will reach) the creator. */
 export type InviteDelivery =
   | { channel: 'IN_APP'; status: 'sent' }
   | { channel: 'EMAIL'; status: EmailResult }
   | { channel: 'ADMIN_OUTREACH'; status: 'pending' };
+
+/** Published briefs a brand can duplicate to make a changed version. */
+const DUPLICABLE_STATUSES: BriefStatus[] = [
+  BriefStatus.OPEN,
+  BriefStatus.SELECTING,
+  BriefStatus.PAUSED,
+  BriefStatus.CLOSED,
+];
+const LIVE_STATUSES: BriefStatus[] = [BriefStatus.OPEN, BriefStatus.SELECTING];
+const BRIEF_LINK_SELECT = {
+  id: true,
+  title: true,
+  status: true,
+  publishedAt: true,
+  createdAt: true,
+} as const;
+
+/** Prisma JSON input from a stored JSON value (null stays unset). */
+function jsonInput(value: Prisma.JsonValue | null) {
+  return value === null ? undefined : (value as Prisma.InputJsonValue);
+}
+
+/** Deadline input as create() always parsed it: a bare date means the end of that day. */
+function parseDeadline(value: string) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? new Date(`${value}T23:59:59.999`)
+    : new Date(value);
+}
 
 @Injectable()
 export class BriefsService {
@@ -86,9 +116,7 @@ export class BriefsService {
         channels: (input.channels as SocialChannel[]) ?? [],
         deliverables: input.deliverables as Prisma.InputJsonValue | undefined,
         applicationDeadline: input.applicationDeadline
-          ? /^\d{4}-\d{2}-\d{2}$/.test(input.applicationDeadline)
-            ? new Date(`${input.applicationDeadline}T23:59:59.999`)
-            : new Date(input.applicationDeadline)
+          ? parseDeadline(input.applicationDeadline)
           : undefined,
         maxCreators: input.maxCreators,
         eligibility: input.eligibility as Prisma.InputJsonValue | undefined,
@@ -99,6 +127,181 @@ export class BriefsService {
     });
     await this.audit(userId, 'brief.create', 'Brief', brief.id);
     return this.presentBrief(brief);
+  }
+
+  /**
+   * Copy a published brief into a new DRAFT that will replace it. Only the brief's own
+   * content is copied; invitations, applications, offers, campaigns and history stay
+   * with the original, which is not changed at all.
+   */
+  async duplicate(userId: string, briefId: string) {
+    const source = await this.prisma.brief.findUnique({
+      where: { id: briefId },
+    });
+    if (!source) throw new NotFoundException('Brief not found.');
+    await this.workspace.requireBrandPermission(
+      userId,
+      source.brandId,
+      'briefs.manage',
+    );
+    // A replacement that was not approved can be revised: the new draft takes its
+    // content and still replaces the same original brief.
+    const rejectedReplacement =
+      source.status === BriefStatus.CANCELLED && source.duplicatedFromId
+        ? source.duplicatedFromId
+        : null;
+    if (!DUPLICABLE_STATUSES.includes(source.status) && !rejectedReplacement) {
+      throw new BadRequestException(
+        source.status === BriefStatus.DRAFT
+          ? 'This brief is still a draft. Edit it instead of duplicating it.'
+          : 'Only published briefs, or a replacement that was not approved, can be duplicated.',
+      );
+    }
+
+    const copy = await this.prisma.brief.create({
+      data: {
+        brandId: source.brandId,
+        title: source.title,
+        internalReference: source.internalReference,
+        objective: source.objective,
+        description: source.description,
+        category: source.category,
+        distribution: source.distribution,
+        rateMode: source.rateMode,
+        rateAmount: source.rateAmount,
+        rateMin: source.rateMin,
+        rateMax: source.rateMax,
+        currency: source.currency,
+        channels: source.channels,
+        eligibility: jsonInput(source.eligibility),
+        deliverables: jsonInput(source.deliverables),
+        rights: jsonInput(source.rights),
+        timing: jsonInput(source.timing),
+        screeningQuestions: jsonInput(source.screeningQuestions),
+        maxCreators: source.maxCreators,
+        // The old deadline is usually past (and the minute cron would close the copy).
+        applicationDeadline: null,
+        status: BriefStatus.DRAFT,
+        publishedAt: null,
+        duplicatedFromId: rejectedReplacement ?? source.id,
+      },
+    });
+    await this.audit(userId, 'brief.duplicate', 'Brief', copy.id, {
+      sourceBriefId: source.id,
+      ...(rejectedReplacement ? { replacesBriefId: rejectedReplacement } : {}),
+    });
+    return this.presentBrief(copy);
+  }
+
+  /**
+   * Edit a DRAFT. Published, pending and closed briefs are never edited. Only the fields
+   * sent change; the write only applies if the brief is still the same draft.
+   */
+  async updateDraft(
+    userId: string,
+    briefId: string,
+    input: UpdateBriefDraftDto,
+  ) {
+    const current = await this.prisma.brief.findUnique({
+      where: { id: briefId },
+    });
+    if (!current) throw new NotFoundException('Brief not found.');
+    await this.workspace.requireBrandPermission(
+      userId,
+      current.brandId,
+      'briefs.manage',
+    );
+    if (current.status !== BriefStatus.DRAFT) {
+      throw new BadRequestException(
+        'Only draft briefs can be edited. Duplicate a published brief to change it.',
+      );
+    }
+    if (
+      input.expectedUpdatedAt &&
+      new Date(input.expectedUpdatedAt).getTime() !==
+        current.updatedAt.getTime()
+    ) {
+      throw new ConflictException(
+        'This draft changed since you opened it. Reload and try again.',
+      );
+    }
+
+    const has = (key: keyof UpdateBriefDraftDto) =>
+      Object.prototype.hasOwnProperty.call(input, key) &&
+      input[key] !== undefined;
+    for (const key of [
+      'title',
+      'description',
+      'distribution',
+      'rateMode',
+      'currency',
+      'channels',
+    ] as const) {
+      if (has(key) && input[key] === null) {
+        throw new BadRequestException(`${key} cannot be empty.`);
+      }
+    }
+
+    const rate = (key: 'rateAmount' | 'rateMin' | 'rateMax') =>
+      has(key) ? (input[key] ?? null) : asNumber(current[key]);
+    const rates = {
+      rateMode: has('rateMode') ? input.rateMode : current.rateMode,
+      rateAmount: rate('rateAmount') ?? undefined,
+      rateMin: rate('rateMin') ?? undefined,
+      rateMax: rate('rateMax') ?? undefined,
+    };
+    this.assertRates(rates as CreateBriefDto);
+
+    const json = (value: unknown) =>
+      value === null ? Prisma.DbNull : (value as Prisma.InputJsonValue);
+    const data: Prisma.BriefUpdateManyMutationInput = {
+      ...(has('title') ? { title: input.title!.trim() } : {}),
+      ...(has('description') ? { description: input.description } : {}),
+      ...(has('objective') ? { objective: input.objective ?? null } : {}),
+      ...(has('category') ? { category: input.category ?? null } : {}),
+      ...(has('distribution') ? { distribution: input.distribution } : {}),
+      ...(has('rateMode') ? { rateMode: input.rateMode } : {}),
+      ...(has('rateAmount') ? { rateAmount: input.rateAmount ?? null } : {}),
+      ...(has('rateMin') ? { rateMin: input.rateMin ?? null } : {}),
+      ...(has('rateMax') ? { rateMax: input.rateMax ?? null } : {}),
+      ...(has('currency') ? { currency: input.currency } : {}),
+      ...(has('channels') ? { channels: input.channels } : {}),
+      ...(has('deliverables')
+        ? { deliverables: json(input.deliverables) }
+        : {}),
+      ...(has('eligibility') ? { eligibility: json(input.eligibility) } : {}),
+      ...(has('rights') ? { rights: json(input.rights) } : {}),
+      ...(has('timing') ? { timing: json(input.timing) } : {}),
+      ...(has('maxCreators') ? { maxCreators: input.maxCreators ?? null } : {}),
+      ...(has('applicationDeadline')
+        ? {
+            applicationDeadline: input.applicationDeadline
+              ? parseDeadline(input.applicationDeadline)
+              : null,
+          }
+        : {}),
+    };
+
+    // Same draft, same version: a concurrent edit or submit makes this match nothing.
+    const updated = await this.prisma.brief.updateMany({
+      where: {
+        id: current.id,
+        status: BriefStatus.DRAFT,
+        updatedAt: current.updatedAt,
+      },
+      data,
+    });
+    if (updated.count !== 1) {
+      throw new ConflictException(
+        'This draft changed or was submitted while you were editing. Reload and try again.',
+      );
+    }
+    await this.audit(userId, 'brief.update_draft', 'Brief', current.id, {
+      fields: Object.keys(data),
+    });
+    return this.presentBrief(
+      await this.prisma.brief.findUniqueOrThrow({ where: { id: current.id } }),
+    );
   }
 
   async publish(userId: string, briefId: string) {
@@ -114,12 +317,25 @@ export class BriefsService {
     ) {
       throw new BadRequestException('Brief cannot be published from the current status.');
     }
+    if (brief.applicationDeadline && brief.applicationDeadline <= new Date()) {
+      // It would go live and be closed by the expiry job straight away.
+      throw new BadRequestException(
+        'Set an application deadline in the future before publishing.',
+      );
+    }
 
     const priorPublishedBriefs = await this.prisma.brief.count({
       where: {
         id: { not: brief.id },
         brand: { organisationId: brief.brand.organisationId },
-        status: { in: [BriefStatus.OPEN, BriefStatus.SELECTING, BriefStatus.CLOSED] },
+        status: {
+          in: [
+            BriefStatus.OPEN,
+            BriefStatus.SELECTING,
+            BriefStatus.PAUSED,
+            BriefStatus.CLOSED,
+          ],
+        },
       },
     });
     const checks = automatedBriefChecks({
@@ -138,23 +354,40 @@ export class BriefsService {
       isFirstCampaign: priorPublishedBriefs === 0,
       rateAnomaly: checks.rateAnomaly,
       prohibitedCategory: checks.prohibitedCategory,
+      isReplacement: Boolean(brief.duplicatedFromId),
     });
     const nextStatus =
       path === 'auto_publish' ? BriefStatus.OPEN : BriefStatus.PENDING_MODERATION;
 
-    const updated = await this.prisma.brief.update({
-      where: { id: briefId },
+    // Only the version that was checked: a concurrent draft edit makes this match nothing.
+    const written = await this.prisma.brief.updateMany({
+      where: { id: briefId, status: brief.status, updatedAt: brief.updatedAt },
       data: {
         status: nextStatus,
         publishedAt: nextStatus === BriefStatus.OPEN ? new Date() : brief.publishedAt,
       },
+    });
+    if (written.count !== 1) {
+      throw new ConflictException(
+        'This brief changed while submitting. Reload and try again.',
+      );
+    }
+    const updated = await this.prisma.brief.findUniqueOrThrow({
+      where: { id: briefId },
     });
     await this.audit(
       userId,
       nextStatus === BriefStatus.OPEN ? 'brief.publish' : 'brief.submit_moderation',
       'Brief',
       briefId,
-      { status: nextStatus, moderationPath: path, prohibitedTerms: checks.prohibitedTerms },
+      {
+        status: nextStatus,
+        moderationPath: path,
+        prohibitedTerms: checks.prohibitedTerms,
+        ...(brief.duplicatedFromId
+          ? { replacementFor: brief.duplicatedFromId }
+          : {}),
+      },
     );
     return {
       ...this.presentBrief(updated),
@@ -162,7 +395,9 @@ export class BriefsService {
       message:
         nextStatus === BriefStatus.OPEN
           ? 'Brief is open for applications.'
-          : 'Queued for admin review (first brief, unverified org, or flagged copy).',
+          : brief.duplicatedFromId
+            ? 'Replacement queued for admin review. The original stays open until the replacement is live.'
+            : 'Queued for admin review (first brief, unverified org, or flagged copy).',
     };
   }
 
@@ -246,18 +481,33 @@ export class BriefsService {
         brandId: true,
         status: true,
         distribution: true,
+        replacedById: true,
         invitations: actor.creatorProfileId
           ? { where: { creatorProfileId: actor.creatorProfileId }, select: { id: true } }
+          : false,
+        applications: actor.creatorProfileId
+          ? {
+              where: { creatorProfileId: actor.creatorProfileId },
+              select: { id: true },
+            }
           : false,
       },
     });
     if (!access) throw new NotFoundException('Brief not found.');
     const brandAccess = actor.isPlatformAdmin || actor.brandIds.includes(access.brandId);
+    const invited = Boolean(access.invitations && access.invitations.length);
+    const applied = Boolean(access.applications && access.applications.length);
+    const live = LIVE_STATUSES.includes(access.status);
+    // A replaced brief (paused, or closed afterwards) stays visible only to creators
+    // already involved, so existing applicants and invitees keep access.
+    const replaced =
+      access.status === BriefStatus.PAUSED ||
+      (access.status === BriefStatus.CLOSED && Boolean(access.replacedById));
     const creatorAccess =
       Boolean(actor.creatorProfileId) &&
-      (access.status === BriefStatus.OPEN || access.status === BriefStatus.SELECTING) &&
-      (access.distribution !== BriefDistribution.INVITE_ONLY ||
-        Boolean(access.invitations && access.invitations.length));
+      ((live &&
+        (access.distribution !== BriefDistribution.INVITE_ONLY || invited)) ||
+        (replaced && (invited || applied)));
     if (!brandAccess && !creatorAccess) {
       throw new ForbiddenException('You cannot view this brief.');
     }
@@ -335,8 +585,23 @@ export class BriefsService {
         },
       };
     });
+    // Brand view: the duplicate/replacement links, so both briefs can point at each other.
+    const links = brandAccess
+      ? await this.prisma.brief.findUniqueOrThrow({
+          where: { id: briefId },
+          select: {
+            duplicatedFrom: { select: BRIEF_LINK_SELECT },
+            replacedBy: { select: BRIEF_LINK_SELECT },
+            duplicates: {
+              select: BRIEF_LINK_SELECT,
+              orderBy: { createdAt: 'desc' },
+            },
+          },
+        })
+      : null;
     return {
       ...this.presentBrief(brief),
+      ...(links ?? {}),
       brand: brief.brand,
       invitations,
       applications: brief.applications.map((application) => ({
@@ -373,7 +638,10 @@ export class BriefsService {
       const briefs = await this.prisma.brief.findMany({
         where: {
           invitations: { some: { creatorProfileId } },
-          status: { in: [BriefStatus.OPEN, BriefStatus.SELECTING] },
+          // Paused (replaced) briefs stay listed for people already invited.
+          status: {
+            in: [BriefStatus.OPEN, BriefStatus.SELECTING, BriefStatus.PAUSED],
+          },
         },
         include: {
           brand: { select: { id: true, name: true } },
@@ -466,6 +734,11 @@ export class BriefsService {
     });
     if (!brief) throw new NotFoundException('Brief not found.');
     await this.workspace.requireBrandPermission(userId, brief.brandId, 'briefs.manage');
+    if (brief.status === BriefStatus.PAUSED) {
+      throw new BadRequestException(
+        'This brief was replaced and no longer takes invitations. Invite creators to the replacement.',
+      );
+    }
 
     if (creatorProfileId) {
       const creator = await this.prisma.creatorProfile.findUnique({
@@ -671,36 +944,175 @@ export class BriefsService {
     return declined;
   }
 
-  async moderate(adminId: string, briefId: string, approve: boolean, reason?: string) {
+  /**
+   * Admin review. Approving a replacement also pauses the brief it replaces, in the same
+   * serializable transaction: either both happen or neither does. Rejecting never
+   * touches the original.
+   */
+  async moderate(
+    adminId: string,
+    briefId: string,
+    approve: boolean,
+    reason?: string,
+  ) {
     await this.workspace.requirePlatformAdmin(adminId);
-    const brief = await this.prisma.brief.findUnique({ where: { id: briefId } });
+    const brief = await this.prisma.brief.findUnique({
+      where: { id: briefId },
+    });
     if (!brief) throw new NotFoundException('Brief not found.');
     if (brief.status !== BriefStatus.PENDING_MODERATION) {
       throw new BadRequestException('Brief is not awaiting moderation.');
     }
-    const updated = await this.prisma.brief.update({
-      where: { id: briefId },
-      data: approve
-        ? { status: BriefStatus.OPEN, publishedAt: new Date() }
-        : { status: BriefStatus.CANCELLED },
-    });
+
+    let result: {
+      updated: NonNullable<typeof brief>;
+      pausedOriginal: { id: string; title: string } | null;
+    };
+    try {
+      result = await this.prisma.$transaction(
+        async (tx) => {
+          if (approve && brief.duplicatedFromId) {
+            // Re-read inside the transaction: the deadline may have passed during review.
+            // Approving would open the replacement, pause the original, and then the
+            // expiry job would close the replacement, leaving nothing live.
+            const current = await tx.brief.findUniqueOrThrow({
+              where: { id: briefId },
+              select: { applicationDeadline: true },
+            });
+            if (
+              current.applicationDeadline &&
+              current.applicationDeadline <= new Date()
+            ) {
+              throw new BadRequestException(
+                'This replacement’s application deadline has passed, so it cannot be approved. The deadline must be updated first: reject it so the brand can duplicate it, set a new deadline and resubmit. The original brief stays open.',
+              );
+            }
+          }
+          // Only one decision wins; a concurrent review matches nothing and rolls back.
+          const decided = await tx.brief.updateMany({
+            where: { id: briefId, status: BriefStatus.PENDING_MODERATION },
+            data: approve
+              ? { status: BriefStatus.OPEN, publishedAt: new Date() }
+              : { status: BriefStatus.CANCELLED },
+          });
+          if (decided.count !== 1) {
+            throw new ConflictException(
+              'This brief has already been reviewed.',
+            );
+          }
+          const pausedOriginal =
+            approve && brief.duplicatedFromId
+              ? await this.pauseReplacedOriginal(tx, {
+                  id: brief.id,
+                  brandId: brief.brandId,
+                  duplicatedFromId: brief.duplicatedFromId,
+                  actorId: adminId,
+                })
+              : null;
+          await tx.auditEvent.create({
+            data: {
+              actorId: adminId,
+              action: approve
+                ? 'brief.moderate.approve'
+                : 'brief.moderate.reject',
+              targetType: 'Brief',
+              targetId: briefId,
+              after: {
+                reason: reason ?? null,
+                ...(brief.duplicatedFromId
+                  ? {
+                      replacementFor: brief.duplicatedFromId,
+                      pausedOriginalId: pausedOriginal?.id ?? null,
+                    }
+                  : {}),
+              },
+            },
+          });
+          return {
+            updated: await tx.brief.findUniqueOrThrow({
+              where: { id: briefId },
+            }),
+            pausedOriginal,
+          };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2034' || error.code === 'P2002')
+      ) {
+        // Lost a race (another review, or the original changed); nothing was applied.
+        throw new ConflictException(
+          'This brief changed at the same time. Reload and try again.',
+        );
+      }
+      throw error;
+    }
+
+    const { updated, pausedOriginal } = result;
+    // After commit: a notification never undoes or blocks the decision.
     await this.notifications.notifyBrand(updated.brandId, {
       type: approve ? 'brief.approved' : 'brief.rejected',
-      title: approve ? `${updated.title} is live` : `${updated.title} was not approved`,
+      title: approve
+        ? `${updated.title} is live`
+        : `${updated.title} was not approved`,
       body: approve
-        ? 'Your brief passed review and is open for applications.'
-        : reason?.trim() || 'Your brief did not pass review. Contact support for details.',
+        ? pausedOriginal
+          ? `Your replacement brief passed review and is open for applications. “${pausedOriginal.title}” is now paused: it takes no new applications, and existing applicants, offers and campaigns carry on.`
+          : 'Your brief passed review and is open for applications.'
+        : reason?.trim() ||
+          'Your brief did not pass review. Contact support for details.',
       href: `/app/briefs/${updated.id}`,
       dedupePrefix: `brief-moderated:${updated.id}`,
     });
-    await this.audit(
-      adminId,
-      approve ? 'brief.moderate.approve' : 'brief.moderate.reject',
-      'Brief',
-      briefId,
-      { reason },
-    );
     return this.presentBrief(updated);
+  }
+
+  /**
+   * Pause the original of an approved replacement, inside the approval transaction.
+   * Only the same brand's live original that has not been replaced already is paused;
+   * otherwise (closed, already replaced, broken link) nothing changes.
+   */
+  private async pauseReplacedOriginal(
+    tx: Prisma.TransactionClient,
+    replacement: {
+      id: string;
+      brandId: string;
+      duplicatedFromId: string;
+      actorId: string;
+    },
+  ) {
+    const original = await tx.brief.findUnique({
+      where: { id: replacement.duplicatedFromId },
+      select: { id: true, brandId: true, status: true, title: true },
+    });
+    if (!original || original.brandId !== replacement.brandId) return null;
+    const paused = await tx.brief.updateMany({
+      where: {
+        id: original.id,
+        brandId: replacement.brandId,
+        status: { in: LIVE_STATUSES },
+        replacedById: null,
+      },
+      data: { status: BriefStatus.PAUSED, replacedById: replacement.id },
+    });
+    if (paused.count !== 1) return null;
+    await tx.auditEvent.create({
+      data: {
+        actorId: replacement.actorId,
+        action: 'brief.retire',
+        targetType: 'Brief',
+        targetId: original.id,
+        before: { status: original.status },
+        after: {
+          status: BriefStatus.PAUSED,
+          replacementBriefId: replacement.id,
+          trigger: 'replacement_approved',
+        },
+      },
+    });
+    return { id: original.id, title: original.title };
   }
 
   async closeBrief(userId: string, briefId: string) {
@@ -716,16 +1128,21 @@ export class BriefsService {
     'briefs.manage',
   );
 
-  if (
-    brief.status !== BriefStatus.OPEN &&
-    brief.status !== BriefStatus.SELECTING
-  ) {
+  // Live briefs, and paused (replaced) originals, can be closed for good.
+  const closable: BriefStatus[] = [...LIVE_STATUSES, BriefStatus.PAUSED];
+  if (!closable.includes(brief.status)) {
     throw new BadRequestException('This brief cannot be closed from its current status.');
   }
 
-  const updated = await this.prisma.brief.update({
-    where: { id: briefId },
+  const closed = await this.prisma.brief.updateMany({
+    where: { id: briefId, status: { in: closable } },
     data: { status: BriefStatus.CLOSED },
+  });
+  if (closed.count !== 1) {
+    throw new ConflictException('This brief changed at the same time. Reload and try again.');
+  }
+  const updated = await this.prisma.brief.findUniqueOrThrow({
+    where: { id: briefId },
   });
 
   await this.audit(userId, 'brief.close', 'Brief', briefId);
@@ -752,6 +1169,10 @@ export class BriefsService {
     applicationDeadline: Date | null;
     maxCreators: number | null;
     eligibility: unknown;
+    rights: unknown;
+    timing: unknown;
+    duplicatedFromId: string | null;
+    replacedById: string | null;
     publishedAt: Date | null;
     createdAt: Date;
     updatedAt: Date;
@@ -775,6 +1196,11 @@ export class BriefsService {
       applicationDeadline: brief.applicationDeadline,
       maxCreators: brief.maxCreators,
       eligibility: brief.eligibility,
+      // Usage rights and timing the brand entered; creators need them to decide.
+      rights: brief.rights,
+      timing: brief.timing,
+      duplicatedFromId: brief.duplicatedFromId,
+      replacedById: brief.replacedById,
       publishedAt: brief.publishedAt,
       createdAt: brief.createdAt,
       updatedAt: brief.updatedAt,
@@ -801,6 +1227,10 @@ export class BriefsService {
       applicationDeadline: Date | null;
       maxCreators: number | null;
       eligibility: unknown;
+      rights: unknown;
+      timing: unknown;
+      duplicatedFromId: string | null;
+      replacedById: string | null;
       publishedAt: Date | null;
       createdAt: Date;
       updatedAt: Date;

@@ -38,6 +38,8 @@ export class AdminOpsService {
             organisation: { select: { publicName: true } },
           },
         },
+        // Replacements always come here; reviewers compare with the original.
+        duplicatedFrom: { select: { id: true, title: true, status: true } },
       },
       orderBy: { createdAt: 'asc' },
       take: 100,
@@ -47,6 +49,7 @@ export class AdminOpsService {
       title: brief.title,
       status: brief.status,
       brand: brief.brand,
+      replacementFor: brief.duplicatedFrom,
     }));
   }
 

@@ -8,6 +8,9 @@ enum BriefStatus {
   PENDING_MODERATION
   OPEN
   SELECTING
+  // Retired in favour of an approved replacement: no new applications or invitations;
+  // existing applicants, invitees, offers and campaigns carry on.
+  PAUSED
   CLOSED
   CANCELLED
 }
@@ -50,15 +53,24 @@ model Brief {
   applicationDeadline DateTime?
   maxCreators         Int?
   publishedAt         DateTime?
+  // Published briefs are never edited: a change is a new draft duplicated from them.
+  duplicatedFromId    String?
+  // Set on an original when an approved replacement retires it (status PAUSED).
+  replacedById        String?           @unique
   createdAt           DateTime          @default(now())
   updatedAt           DateTime          @updatedAt
 
-  brand        Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade)
-  invitations  BriefInvitation[]
-  applications Application[]
-  campaigns    Campaign[]
+  brand          Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  invitations    BriefInvitation[]
+  applications   Application[]
+  campaigns      Campaign[]
+  duplicatedFrom Brief?            @relation("BriefDuplicates", fields: [duplicatedFromId], references: [id], onDelete: SetNull)
+  duplicates     Brief[]           @relation("BriefDuplicates")
+  replacedBy     Brief?            @relation("BriefReplacement", fields: [replacedById], references: [id], onDelete: SetNull)
+  replaces       Brief?            @relation("BriefReplacement")
 
   @@index([brandId, status])
+  @@index([duplicatedFromId])
 }
 
 enum InvitationStatus {

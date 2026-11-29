@@ -54,7 +54,9 @@ export class CampaignsService {
       where: { id: campaignId },
       include: {
         brand: { select: { id: true, name: true } },
-        brief: { select: { id: true, title: true } },
+        brief: {
+          select: { id: true, title: true, rights: true, timing: true },
+        },
         deliverables: {
           where:
             side === 'creator' && participant
