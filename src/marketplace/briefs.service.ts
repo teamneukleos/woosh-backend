@@ -41,6 +41,12 @@ export type InviteDelivery =
   | { channel: 'EMAIL'; status: EmailResult }
   | { channel: 'ADMIN_OUTREACH'; status: 'pending' };
 
+/**
+ * Re-inviting a creator who was already notified sends a reminder, at most one per
+ * window: a double submit or a retried request inside it is the same invite action.
+ */
+const REINVITE_REMINDER_WINDOW_MS = 10 * 60 * 1000;
+
 /** Published briefs a brand can duplicate to make a changed version. */
 const DUPLICABLE_STATUSES: BriefStatus[] = [
   BriefStatus.OPEN,
@@ -752,15 +758,7 @@ export class BriefsService {
         create: { briefId, creatorProfileId, message: input.message, status: 'SENT' },
         update: { message: input.message, status: 'SENT' },
       });
-      // One per invitation send: re-sending the same invite does not email again.
-      await this.notifications.create({
-        userId: creator.userId,
-        type: 'brief.invited',
-        title: `${brief.brand.name} invited you to ${brief.title}`,
-        body: this.briefInviteCopy(brief, input.message),
-        href: `/app/jobs/${brief.id}`,
-        dedupeKey: `brief-invited:${invite.id}`,
-      });
+      await this.notifyInvitee(creator.userId, invite.id, brief, input.message);
       await this.audit(userId, 'brief.invite', 'BriefInvitation', invite.id);
       return { ...invite, delivery: { channel: 'IN_APP', status: 'sent' } };
     }
@@ -878,6 +876,62 @@ export class BriefsService {
       ...(sent.provider === 'resend' ? { providerId: sent.id } : {}),
     });
     return { ...invite, delivery: { channel: 'EMAIL', status: result } };
+  }
+
+  /**
+   * First invite: the original `brief-invited:<invitationId>` notification and email.
+   * Re-invite (that notification already exists): a new reminder notification, emailed
+   * through the same policy, preferences and template. Its dedupe key is bucketed by
+   * REINVITE_REMINDER_WINDOW_MS, and any invite or reminder notified inside the window
+   * suppresses it, so repeated processing of one invite action emails once.
+   */
+  private async notifyInvitee(
+    userId: string,
+    invitationId: string,
+    brief: {
+      id: string;
+      brand: { name: string };
+      title: string;
+      description: string;
+    },
+    message?: string,
+  ) {
+    const firstKey = `brief-invited:${invitationId}`;
+    const reminderPrefix = `${firstKey}:reminder:`;
+    const notification = {
+      userId,
+      type: 'brief.invited',
+      title: `${brief.brand.name} invited you to ${brief.title}`,
+      body: this.briefInviteCopy(brief, message),
+      href: `/app/jobs/${brief.id}`,
+    };
+    const alreadyNotified = await this.prisma.notification.findUnique({
+      where: { dedupeKey: firstKey },
+      select: { id: true },
+    });
+    if (!alreadyNotified) {
+      await this.notifications.create({ ...notification, dedupeKey: firstKey });
+      return;
+    }
+
+    const now = Date.now();
+    const recent = await this.prisma.notification.findFirst({
+      where: {
+        userId,
+        createdAt: { gte: new Date(now - REINVITE_REMINDER_WINDOW_MS) },
+        OR: [
+          { dedupeKey: firstKey },
+          { dedupeKey: { startsWith: reminderPrefix } },
+        ],
+      },
+      select: { id: true },
+    });
+    if (recent) return;
+    await this.notifications.create({
+      ...notification,
+      title: `Reminder: ${notification.title}`,
+      dedupeKey: `${reminderPrefix}${Math.floor(now / REINVITE_REMINDER_WINDOW_MS)}`,
+    });
   }
 
   private briefInviteCopy(
