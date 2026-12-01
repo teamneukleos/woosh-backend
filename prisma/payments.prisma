@@ -1,6 +1,8 @@
 // ─── Payments & ledger ──────────────────────────────────────────────────────
 // BrandWallet is per Brand (agency clients never share a ledger).
-// Accept commits PaymentObligation from that wallet (platformFee = 0).
+// Accept commits PaymentObligation from that wallet: the creator's agreed compensation
+// (grossAmount = netAmount, paid to the creator in full) plus Woosh's commission
+// (platformFee, charged to the brand on top). The rate used is snapshotted per obligation.
 // Approve → 72h hold (availableAt) → Paystack payout to CreatorPayoutAccount.
 // Woosh owns obligation + ledger; Paystack is the rail.
 
@@ -72,6 +74,9 @@ model PaymentObligation {
   campaignParticipantId String
   grossAmount           Decimal          @db.Decimal(12, 2)
   platformFee           Decimal          @default(0) @db.Decimal(12, 2)
+  /// Commission rate (basis points, 100 = 1%) applied when this obligation was created.
+  /// Null on obligations created before rates were snapshotted (all of those were 0%).
+  platformFeeRateBps    Int?
   netAmount             Decimal          @db.Decimal(12, 2)
   currency              String           @default("NGN")
   status                ObligationStatus @default(PENDING_FUNDING)
@@ -93,6 +98,20 @@ model PaymentObligation {
 
   @@unique([campaignParticipantId])
   @@index([status, availableAt])
+}
+
+/// Woosh's commission rate, charged to the brand on top of the creator's compensation.
+/// Basis points (100 = 1%). One row per scope; only "global" exists today. A brand-specific
+/// scope can be added later without changing how obligations snapshot the rate they used.
+/// No row means 0%.
+model CommissionSetting {
+  scope       String   @id
+  rateBps     Int      @default(0)
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  updatedBy User? @relation("CommissionSettingUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
 }
 
 model LedgerTransaction {

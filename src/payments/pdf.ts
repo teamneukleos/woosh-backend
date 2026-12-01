@@ -5,7 +5,8 @@ export type PdfDocumentInput = {
   type: string;
   currency: string;
   grossAmount: number;
-  feeAmount: number;
+  /** Omitted for creator-facing documents: the creator is never shown Woosh's commission. */
+  feeAmount?: number;
   netAmount: number;
   generatedAt: Date | string;
   snapshot: unknown;
@@ -82,7 +83,9 @@ export async function renderFinancialDocumentPdf(input: PdfDocumentInput) {
   }
   y -= 8;
   write(`Gross     ${money(input.currency, input.grossAmount)}`, 11, 'bold');
-  write(`Fee (0%)  ${money(input.currency, input.feeAmount)}`, 11);
+  if (input.feeAmount !== undefined) {
+    write(`Fee (0%)  ${money(input.currency, input.feeAmount)}`, 11);
+  }
   write(`Net       ${money(input.currency, input.netAmount)}`, 12, 'bold');
 
   const lines = Array.isArray(snapshot.lines) ? snapshot.lines : [];

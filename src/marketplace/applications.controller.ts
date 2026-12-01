@@ -2,6 +2,7 @@ import { Body, Controller, Param, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { AcceptApplicationDto } from './dto/accept-application.dto';
 import { CounterOfferDto } from './dto/counter-offer.dto';
 import { WithdrawApplicationDto } from './dto/withdraw.dto';
 import { SelectionService } from './selection.service';
@@ -29,10 +30,14 @@ export class ApplicationsController {
   @ApiOperation({
     summary: 'Accept a creator (fund-before-select)',
     description:
-      'Locks the agreed rate from the brand wallet into a COMMITTED obligation. Platform fee is 0%. Fails and rolls back if the wallet cannot cover the creator rate. If offers exist, one must be AGREED first.',
+      'Reserves the creator compensation plus Woosh commission from the brand wallet into a COMMITTED obligation. Fails and rolls back if the wallet cannot cover the total. If offers exist, one must be AGREED first. If expectedTotal / expectedCommissionRateBps are sent and no longer match, returns 409 and reserves nothing.',
   })
-  accept(@CurrentUser() user: { id: string }, @Param('id') id: string) {
-    return this.selection.accept(user.id, id);
+  accept(
+    @CurrentUser() user: { id: string },
+    @Param('id') id: string,
+    @Body() body: AcceptApplicationDto,
+  ) {
+    return this.selection.accept(user.id, id, body);
   }
 
   @Post(':id/withdraw')

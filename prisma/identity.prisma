@@ -46,6 +46,7 @@ model User {
   messagesSent            Message[]              @relation("MessageSender")
   notifications           Notification[]
   portfolioItemsModerated CreatorPortfolioItem[] @relation("PortfolioModerator")
+  commissionSettings      CommissionSetting[]    @relation("CommissionSettingUpdatedBy")
 }
 
 /// Google / Apple (and later social login) identity link.
