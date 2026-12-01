@@ -3,6 +3,7 @@ import { CreatorModule } from '../creator/creator.module';
 import { OrganisationModule } from '../organisation/organisation.module';
 import { AdminPaymentsController } from './admin-payments.controller';
 import { BrandPaymentsController } from './brand-payments.controller';
+import { CommissionService } from './commission.service';
 import { CreatorPaymentsController } from './creator-payments.controller';
 import { DisputesController } from './disputes.controller';
 import { DisputesService } from './disputes.service';
@@ -26,6 +27,7 @@ import { WebhooksService } from './webhooks.service';
   ],
   providers: [
     WalletService,
+    CommissionService,
     PayoutAccountService,
     PayoutService,
     DisputesService,

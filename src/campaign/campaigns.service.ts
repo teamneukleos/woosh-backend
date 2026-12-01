@@ -1,5 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { asNumber } from '../common/fees';
+import { reservedBreakdown } from '../payments/brand-breakdown';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CampaignAccessService } from './access.service';
@@ -71,7 +72,11 @@ export class CampaignsService {
         },
         participants: {
           where: side === 'creator' && participant ? { id: participant.id } : undefined,
-          include: { creator: { select: { id: true, displayName: true } } },
+          include: {
+            creator: { select: { id: true, displayName: true } },
+            // Brand side only: what this hire reserved from the brand wallet.
+            obligations: side === 'creator' ? false : true,
+          },
         },
         conversations: {
           include: { messages: { orderBy: { createdAt: 'asc' } } },
@@ -93,6 +98,13 @@ export class CampaignsService {
         currency: row.currency,
         status: row.status,
         termsAcceptedAt: row.termsAcceptedAt,
+        ...(side === 'creator'
+          ? {}
+          : {
+              brandPayment: row.obligations?.[0]
+                ? reservedBreakdown(row.obligations[0])
+                : null,
+            }),
       })),
       deliverables: campaign.deliverables.map((row) => ({
         id: row.id,

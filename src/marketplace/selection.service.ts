@@ -13,12 +13,20 @@ import {
   Prisma,
   SocialChannel,
 } from '@prisma/client';
+import {
+  approvalLimitExceeded,
+  asNumber,
+  obligationBrandTotal,
+  priceCommission,
+} from '../common/fees';
 import { hasPermission } from '../common/permissions';
 import { canRespondToOffer, canWithdrawApplication } from '../common/work-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
+import { applicableCommissionBps } from '../payments/commission.service';
 import { WalletService } from '../payments/wallet.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { acceptCompensation } from './accept-terms';
 import type { ApplyBriefDto } from './dto/apply-brief.dto';
 
 const ACCEPT_RATE_THRESHOLD = Number(process.env.WOOSH_ACCEPT_RATE_THRESHOLD ?? '500000');
@@ -239,7 +247,15 @@ export class SelectionService {
     return { id: updated.id, status: updated.status };
   }
 
-  async accept(userId: string, applicationId: string) {
+  async accept(
+    userId: string,
+    applicationId: string,
+    /** What the brand confirmed; checked against the exact reservation. */
+    expected: {
+      expectedTotal?: number;
+      expectedCommissionRateBps?: number;
+    } = {},
+  ) {
     const { application: accessApp, side } = await this.requireApplicationAccess(
       applicationId,
       userId,
@@ -266,16 +282,19 @@ export class SelectionService {
       throw new BadRequestException('Application can no longer be accepted.');
     }
 
-    const agreed = application.offers.find((offer) => offer.status === 'AGREED');
-    if (application.offers.length > 0 && !agreed) {
+    const terms = acceptCompensation(application);
+    if (terms.awaitingAgreement) {
       throw new BadRequestException('The creator must agree to the active offer first.');
     }
-    const rate = agreed?.amount ?? application.proposedRate ?? application.brief.rateAmount;
-    if (rate == null) {
+    if (terms.amount == null) {
       throw new BadRequestException('No agreed rate — accept or counter an offer first.');
     }
-    const rateNum = Number(rate);
-    await this.assertCanAcceptRate(userId, application.brief.brandId, rateNum);
+    const rateNum = terms.amount;
+    const approvalLimit = await this.assertCanAcceptRate(
+      userId,
+      application.brief.brandId,
+      rateNum,
+    );
 
     const specs = Array.isArray(application.brief.deliverables)
       ? (application.brief.deliverables as DeliverableSpec[])
@@ -342,7 +361,7 @@ export class SelectionService {
         data: {
           campaignId: created.id,
           creatorProfileId: application.creatorProfileId,
-          agreedRate: rate,
+          agreedRate: rateNum,
           currency: application.currency,
         },
       });
@@ -362,13 +381,17 @@ export class SelectionService {
     const participant = campaign.participants[0];
     if (!participant) throw new BadRequestException('Campaign participant missing.');
 
+    let obligation: Awaited<ReturnType<WalletService['commitOnAccept']>>;
     try {
-      await this.wallets.commitOnAccept({
+      obligation = await this.wallets.commitOnAccept({
         brandId: application.brief.brandId,
         campaignParticipantId: participant.id,
         gross: rateNum,
         currency: application.currency,
         actorUserId: userId,
+        approvalLimit,
+        expectedTotal: expected.expectedTotal,
+        expectedCommissionRateBps: expected.expectedCommissionRateBps,
       });
     } catch (error) {
       // Funds were not reserved: undo the campaign and return the application to where it was.
@@ -421,7 +444,11 @@ export class SelectionService {
       applicationId,
       agreedRate: rateNum,
       currency: application.currency,
-      platformFee: 0,
+      /** Woosh commission charged to the brand on top of agreedRate (snapshotted rate). */
+      platformFee: asNumber(obligation.platformFee) ?? 0,
+      platformFeeRateBps: obligation.platformFeeRateBps ?? 0,
+      /** What the brand wallet was debited: agreedRate + platformFee. */
+      brandTotal: obligationBrandTotal(obligation),
       deliverables: campaign.deliverables.map((row) => ({
         id: row.id,
         title: row.title,
@@ -653,7 +680,18 @@ export class SelectionService {
     return { ok: true, message: 'This account is now a platform admin (local only).' };
   }
 
-  private async assertCanAcceptRate(actorId: string, brandId: string, rate: number) {
+  /**
+   * Members who cannot approve money (managers) may only accept hires whose total brand
+   * commitment (creator compensation + Woosh commission) is within the manager threshold.
+   * Checked here with the current rate so a refusal comes before anything is created, and
+   * again by commitOnAccept against the exact snapshotted total. Returns that limit, or
+   * null when the actor may approve any amount.
+   */
+  private async assertCanAcceptRate(
+    actorId: string,
+    brandId: string,
+    rate: number,
+  ): Promise<number | null> {
     const brand = await this.prisma.brand.findUnique({
       where: { id: brandId },
       select: { organisationId: true },
@@ -667,20 +705,24 @@ export class SelectionService {
         where: { userId: actorId, brandId },
       });
       if (!brandMem) throw new ForbiddenException('Not a brand/agency member.');
-      if (rate > ACCEPT_RATE_THRESHOLD) {
-        throw new ForbiddenException(
-          `Rate ₦${rate.toLocaleString()} exceeds manager threshold ₦${ACCEPT_RATE_THRESHOLD.toLocaleString()}. An owner or finance user must accept.`,
-        );
-      }
-      return;
+      await this.assertWithinApprovalLimit(brandId, rate);
+      return ACCEPT_RATE_THRESHOLD;
     }
     const canApproveMoney = hasPermission(membership.role, 'payments.approve', {
       canApprovePayments: membership.canApprovePayments,
     });
-    if (rate > ACCEPT_RATE_THRESHOLD && !canApproveMoney) {
-      throw new ForbiddenException(
-        `Rate ₦${rate.toLocaleString()} exceeds manager threshold ₦${ACCEPT_RATE_THRESHOLD.toLocaleString()}. An owner or finance user must accept.`,
-      );
+    if (canApproveMoney) return null;
+    await this.assertWithinApprovalLimit(brandId, rate);
+    return ACCEPT_RATE_THRESHOLD;
+  }
+
+  private async assertWithinApprovalLimit(brandId: string, rate: number) {
+    const priced = priceCommission(
+      rate,
+      await applicableCommissionBps(this.prisma, brandId),
+    );
+    if (priced.brandTotal > ACCEPT_RATE_THRESHOLD) {
+      throw approvalLimitExceeded(priced, ACCEPT_RATE_THRESHOLD);
     }
   }
 

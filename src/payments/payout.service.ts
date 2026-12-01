@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { asNumber } from '../common/fees';
+import { asNumber, obligationBrandTotal } from '../common/fees';
 import {
   assertProductionPaymentConfiguration,
   canTransitionObligation,
@@ -21,7 +21,12 @@ import {
   paystackConfigured,
   verifyTransfer,
 } from './paystack.client';
-import { presentObligation } from './present';
+import {
+  earnCommission,
+  reverseCommission,
+  unearnCommission,
+} from './commission-ledger';
+import { presentObligation, presentObligationForCreator } from './present';
 import { hasReservedFunds } from './wallet.service';
 
 type PayoutOutcome = 'processing' | 'paid' | 'failed';
@@ -158,7 +163,7 @@ export class PayoutService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return rows.map((row) => presentObligation(row));
+    return rows.map((row) => presentObligationForCreator(row));
   }
 
   async listBrandPayments(brandId: string) {
@@ -180,8 +185,13 @@ export class PayoutService {
   }
 
   async getForActor(obligationId: string, userId: string) {
-    const { obligation } = await this.requireObligationAccess(obligationId, userId);
-    return presentObligation(obligation);
+    const { obligation, side } = await this.requireObligationAccess(
+      obligationId,
+      userId,
+    );
+    return side === 'creator'
+      ? presentObligationForCreator(obligation)
+      : presentObligation(obligation);
   }
 
   /**
@@ -502,7 +512,8 @@ export class PayoutService {
           },
         });
         if (input.reversed) {
-          const full = Number(obligation.grossAmount) + Number(obligation.platformFee);
+          // Compensation + commission go back to the brand; the commission is not earned.
+          const full = obligationBrandTotal(obligation);
           const participant = await db.campaignParticipant.findUniqueOrThrow({
             where: { id: obligation.campaignParticipantId },
             include: { campaign: true },
@@ -525,6 +536,11 @@ export class PayoutService {
             where: { brandId: participant.campaign.brandId },
             data: { balance: { increment: full } },
           });
+          await reverseCommission(
+            db,
+            obligation.id,
+            'Transfer reversed before payment; brand refunded',
+          );
         }
         return true;
       });
@@ -551,6 +567,7 @@ export class PayoutService {
         where: { id: obligationId },
         data: { status: 'PAID', paidAt: new Date(), failureReason: null },
       });
+      await earnCommission(db, obligationId);
       return true;
     });
     if (!settled) return tx;
@@ -626,6 +643,13 @@ export class PayoutService {
       if (moved.count !== 1) {
         throw new BadRequestException('Payment changed while recording the reversal.');
       }
+      // The creator was not paid after all: the commission is no longer earned (but nothing
+      // has been refunded to the brand either).
+      await unearnCommission(
+        db,
+        obligationId,
+        `Payout reversed after payment: ${detail}`,
+      );
       await db.auditEvent.create({
         data: {
           action: 'payment.payout.reversed_after_paid',
@@ -996,6 +1020,7 @@ export class PayoutService {
         where: { id: input.obligationId },
         data: { status: 'PAID', paidAt: new Date() },
       });
+      await earnCommission(db, input.obligationId);
     });
     await this.createBrandReceipt(input.obligationId);
     await this.auditPayout(input.actorUserId, input.obligationId, 'payment.mark_paid', {

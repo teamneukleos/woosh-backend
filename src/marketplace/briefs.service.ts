@@ -20,6 +20,12 @@ import { issueClaimToken, recoverClaimToken } from '../creator/claim-link';
 import { MailService } from '../mail/mail.service';
 import { claimInviteMessage } from '../mail/templates';
 import { asNumber } from '../common/fees';
+import {
+  type BrandPaymentBreakdown,
+  quotedBreakdown,
+  reservedBreakdown,
+} from '../payments/brand-breakdown';
+import { applicableCommissionBps } from '../payments/commission.service';
 import { scoreBriefFit } from '../common/matching';
 import { automatedBriefChecks, moderationPath } from '../common/trust';
 import { WorkspaceService } from '../organisation/workspace.service';
@@ -32,6 +38,7 @@ import {
   loadOutreachEvents,
   type EmailResult,
 } from './outreach';
+import { acceptCompensation, type AcceptCompensation } from './accept-terms';
 import type { CreateBriefDto } from './dto/create-brief.dto';
 import type { UpdateBriefDraftDto } from './dto/update-brief.dto';
 
@@ -605,9 +612,12 @@ export class BriefsService {
           },
         })
       : null;
+    // Brand view only: what each hire costs the brand. Never computed for creators.
+    const brandPricing = brandAccess ? await this.brandPricing(brief) : null;
     return {
       ...this.presentBrief(brief),
       ...(links ?? {}),
+      ...(brandPricing ? { commissionRateBps: brandPricing.rateBps } : {}),
       brand: brief.brand,
       invitations,
       applications: brief.applications.map((application) => ({
@@ -617,8 +627,87 @@ export class BriefsService {
           ...offer,
           amount: Number(offer.amount),
         })),
+        ...(brandPricing
+          ? { brandPayment: brandPricing.payments.get(application.id) ?? null }
+          : {}),
       })),
     };
+  }
+
+  /**
+   * Brand-facing cost of each hire on this brief, from the backend's commission calculation:
+   * accepted creators show what their obligation actually reserved (snapshotted rate);
+   * decidable applications show what Accept would reserve now, using the same compensation
+   * rule as accept (acceptCompensation) and the rate currently in force.
+   */
+  private async brandPricing(brief: {
+    id: string;
+    brandId: string;
+    rateAmount: Prisma.Decimal | null;
+    applications: Array<{
+      id: string;
+      status: ApplicationStatus;
+      creatorProfileId: string;
+      currency: string;
+      proposedRate: Prisma.Decimal | null;
+      offers: Array<{
+        status: string;
+        amount: Prisma.Decimal;
+        createdAt: Date;
+      }>;
+    }>;
+  }) {
+    const [rateBps, obligations] = await Promise.all([
+      applicableCommissionBps(this.prisma, brief.brandId),
+      this.prisma.paymentObligation.findMany({
+        where: { participant: { campaign: { briefId: brief.id } } },
+        include: { participant: { select: { creatorProfileId: true } } },
+      }),
+    ]);
+    const reservedByCreator = new Map(
+      obligations.map((row) => [row.participant.creatorProfileId, row]),
+    );
+    const payments = new Map<
+      string,
+      | (BrandPaymentBreakdown & {
+          compensationBasis?: AcceptCompensation['basis'];
+          awaitingAgreement?: boolean;
+        })
+      | null
+    >();
+    for (const application of brief.applications) {
+      const reserved =
+        application.status === ApplicationStatus.ACCEPTED
+          ? reservedByCreator.get(application.creatorProfileId)
+          : undefined;
+      if (reserved) {
+        payments.set(application.id, reservedBreakdown(reserved));
+        continue;
+      }
+      if (
+        application.status !== ApplicationStatus.APPLIED &&
+        application.status !== ApplicationStatus.SHORTLISTED
+      ) {
+        payments.set(application.id, null);
+        continue;
+      }
+      const terms = acceptCompensation({
+        offers: application.offers,
+        proposedRate: application.proposedRate,
+        brief,
+      });
+      payments.set(
+        application.id,
+        terms.amount == null
+          ? null
+          : {
+              ...quotedBreakdown(terms.amount, rateBps, application.currency),
+              compensationBasis: terms.basis,
+              awaitingAgreement: terms.awaitingAgreement,
+            },
+      );
+    }
+    return { rateBps, payments };
   }
 
   async listJobs(creatorProfileId: string, tab?: string) {

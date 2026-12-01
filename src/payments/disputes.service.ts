@@ -1,9 +1,11 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import type { DisputeCategory, DisputeResolutionType } from '@prisma/client';
+import { obligationBrandTotal } from '../common/fees';
 import { canTransitionObligation, disputeWindowOpen } from '../common/payments-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { reverseCommission } from './commission-ledger';
 import { PayoutService } from './payout.service';
 
 function assertTransition(
@@ -231,8 +233,8 @@ export class DisputesService {
         throw new BadRequestException('Payment changed while resolving the dispute; refresh and try again.');
       }
       if (nextStatus === 'REVERSED') {
-        const amount =
-          Number(dispute.obligation.grossAmount) + Number(dispute.obligation.platformFee);
+        // Compensation + commission go back to the brand; the commission is not earned.
+        const amount = obligationBrandTotal(dispute.obligation);
         const brandId = dispute.obligation.participant.campaign.brandId;
         await tx.brandWallet.update({
           where: { brandId },
@@ -252,6 +254,11 @@ export class DisputesService {
             metadata: { brandId, disputeId: dispute.id },
           },
         });
+        await reverseCommission(
+          tx,
+          dispute.obligationId,
+          `Dispute ${dispute.id} refunded to brand`,
+        );
       }
     });
     await this.prisma.auditEvent.create({

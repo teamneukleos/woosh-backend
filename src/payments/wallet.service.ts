@@ -1,17 +1,25 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
-import { asNumber, capacityRequired, splitFee } from '../common/fees';
+import {
+  approvalLimitExceeded,
+  asNumber,
+  obligationBrandTotal,
+  priceCommission,
+} from '../common/fees';
 import {
   assertProductionPaymentConfiguration,
   payoutReleaseAt,
 } from '../common/payments-policy';
 import { PrismaService } from '../prisma/prisma.service';
+import { applicableCommissionBps } from './commission.service';
+import { recordPendingCommission } from './commission-ledger';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   assignDedicatedVirtualAccount,
@@ -521,9 +529,12 @@ export class WalletService {
     gross: number;
     currency: string;
     actorUserId: string;
+    /** Max brand total (compensation + commission) this actor may commit; null = no limit. */
+    approvalLimit?: number | null;
+    /** What the brand confirmed. If sent and different from what would be reserved: 409. */
+    expectedTotal?: number;
+    expectedCommissionRateBps?: number;
   }) {
-    const required = capacityRequired(input.gross);
-    const { platformFee, net } = splitFee(input.gross);
     const wallet = await this.getOrCreate(input.brandId, input.currency);
 
     const obligation = await this.prisma.$transaction(
@@ -533,21 +544,52 @@ export class WalletService {
         });
         if (existing) return existing;
 
+        // The rate in force at this moment is snapshotted on the obligation; later rate
+        // changes never touch it. Compensation goes to the creator in full; the commission
+        // is added on top for the brand.
+        const priced = priceCommission(
+          input.gross,
+          await applicableCommissionBps(tx, input.brandId),
+        );
+        const required = priced.brandTotal;
+        // The brand must have confirmed exactly this amount: the rate or the compensation
+        // may have changed after the total was shown. Checked against the same pricing
+        // that is reserved below, inside this transaction.
+        const totalChanged =
+          input.expectedTotal !== undefined &&
+          Math.round(input.expectedTotal * 100) !== Math.round(required * 100);
+        const rateChanged =
+          input.expectedCommissionRateBps !== undefined &&
+          input.expectedCommissionRateBps !== priced.rateBps;
+        if (totalChanged || rateChanged) {
+          throw new ConflictException(
+            `The amount changed since you reviewed it. Accepting now reserves ₦${required.toLocaleString()} (₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh commission at ${priced.rateBps / 100}%). Review the new total and accept again.`,
+          );
+        }
+        if (input.approvalLimit != null && required > input.approvalLimit) {
+          throw approvalLimitExceeded(priced, input.approvalLimit);
+        }
+
         const current = await tx.brandWallet.findUniqueOrThrow({
           where: { id: wallet.id },
         });
         if (Number(current.balance) < required) {
+          const breakdown =
+            priced.platformFee > 0
+              ? `₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh commission`
+              : 'creator compensation';
           throw new BadRequestException(
-            `Insufficient brand funds. Need ₦${required.toLocaleString()} (creator rate); wallet has ₦${Number(current.balance).toLocaleString()}. Top up the wallet first.`,
+            `Insufficient brand funds. Need ₦${required.toLocaleString()} (${breakdown}); wallet has ₦${Number(current.balance).toLocaleString()}. Top up the wallet first.`,
           );
         }
 
         const created = await tx.paymentObligation.create({
           data: {
             campaignParticipantId: input.campaignParticipantId,
-            grossAmount: input.gross,
-            platformFee,
-            netAmount: net,
+            grossAmount: priced.gross,
+            platformFee: priced.platformFee,
+            platformFeeRateBps: priced.rateBps,
+            netAmount: priced.net,
             currency: input.currency,
             status: 'COMMITTED',
           },
@@ -571,8 +613,19 @@ export class WalletService {
               brandId: input.brandId,
               campaignParticipantId: input.campaignParticipantId,
               purpose: 'accept_commitment',
+              creatorCompensation: priced.gross,
+              platformFee: priced.platformFee,
+              platformFeeRateBps: priced.rateBps,
             } as Prisma.InputJsonValue,
           },
+        });
+        await recordPendingCommission(tx, {
+          obligationId: created.id,
+          platformFee: priced.platformFee,
+          rateBps: priced.rateBps,
+          currency: input.currency,
+          brandId: input.brandId,
+          campaignParticipantId: input.campaignParticipantId,
         });
         return created;
       },
@@ -585,7 +638,13 @@ export class WalletService {
         action: 'payment.commit',
         targetType: 'PaymentObligation',
         targetId: obligation.id,
-        after: { required, gross: input.gross, platformFee, net },
+        after: {
+          required: obligationBrandTotal(obligation),
+          gross: asNumber(obligation.grossAmount),
+          platformFee: asNumber(obligation.platformFee),
+          platformFeeRateBps: obligation.platformFeeRateBps,
+          net: asNumber(obligation.netAmount),
+        },
       },
     });
 
@@ -720,11 +779,18 @@ export class WalletService {
 
 /**
  * True only when commitOnAccept actually debited the brand wallet for this payment: the
- * SUCCEEDED `commit_<participant>` ledger row exists, belongs to it and covers the gross.
+ * SUCCEEDED `commit_<participant>` ledger row exists, belongs to it and covers what this
+ * obligation itself records (compensation + its own snapshotted commission). Never uses the
+ * current commission rate, so changing the rate cannot strand existing reservations.
  */
 export async function hasReservedFunds(
   db: Prisma.TransactionClient | PrismaService,
-  obligation: { id: string; campaignParticipantId: string; grossAmount: Prisma.Decimal | number },
+  obligation: {
+    id: string;
+    campaignParticipantId: string;
+    grossAmount: Prisma.Decimal | number;
+    platformFee: Prisma.Decimal | number;
+  },
 ) {
   const reservation = await db.ledgerTransaction.findUnique({
     where: { idempotencyKey: `commit_${obligation.campaignParticipantId}` },
@@ -733,7 +799,7 @@ export async function hasReservedFunds(
     reservation &&
       reservation.status === 'SUCCEEDED' &&
       reservation.obligationId === obligation.id &&
-      Number(reservation.amount) >= capacityRequired(Number(obligation.grossAmount)),
+      Number(reservation.amount) >= obligationBrandTotal(obligation),
   );
 }
 

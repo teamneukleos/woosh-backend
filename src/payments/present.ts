@@ -1,4 +1,5 @@
 import { asNumber } from '../common/fees';
+import { reservedBreakdown } from './brand-breakdown';
 
 export function presentPayoutAccount(account: {
   id: string;
@@ -61,6 +62,7 @@ export function presentObligation(obligation: {
   status: string;
   grossAmount: { toNumber?: () => number } | number;
   platformFee: { toNumber?: () => number } | number;
+  platformFeeRateBps: number | null;
   netAmount: { toNumber?: () => number } | number;
   currency: string;
   approvedAt: Date | null;
@@ -114,6 +116,8 @@ export function presentObligation(obligation: {
     platformFee: presentMoney(obligation.platformFee),
     netAmount: presentMoney(obligation.netAmount),
     currency: obligation.currency,
+    /** Brand-facing: compensation + Woosh commission (snapshotted rate) = total reserved. */
+    brandBreakdown: reservedBreakdown(obligation),
     approvedAt: obligation.approvedAt,
     availableAt: obligation.availableAt,
     processingAt: obligation.processingAt,
@@ -140,14 +144,39 @@ export function presentObligation(obligation: {
       subject: row.subject,
       createdAt: row.createdAt,
     })),
-    transactions: obligation.transactions?.map((row) => ({
-      id: row.id,
-      type: row.type,
-      status: row.status,
-      amount: presentMoney(row.amount),
-      currency: row.currency,
-      createdAt: row.createdAt,
-      completedAt: row.completedAt,
-    })),
+    // Commission (FEE) rows are Woosh's internal revenue records: the brand already sees the
+    // commission in brandBreakdown and in the reservation, so listing them would read as a
+    // second charge. Woosh revenue is reported through the admin revenue endpoint.
+    transactions: obligation.transactions
+      ?.filter((row) => row.type !== 'FEE')
+      .map((row) => ({
+        id: row.id,
+        type: row.type,
+        status: row.status,
+        amount: presentMoney(row.amount),
+        currency: row.currency,
+        createdAt: row.createdAt,
+        completedAt: row.completedAt,
+      })),
   };
+}
+
+/**
+ * What a creator may see of a payment: their full compensation and their payout attempts.
+ * Never Woosh's commission (platformFee), and no reservation/refund/commission ledger rows,
+ * whose amounts include the commission charged to the brand.
+ */
+export function presentObligationForCreator(
+  obligation: Parameters<typeof presentObligation>[0],
+) {
+  const view = presentObligation({
+    ...obligation,
+    transactions: obligation.transactions?.filter(
+      (row) => row.type === 'PAYOUT',
+    ),
+  });
+  const { platformFee, brandBreakdown, ...creatorView } = view;
+  void platformFee;
+  void brandBreakdown;
+  return creatorView;
 }

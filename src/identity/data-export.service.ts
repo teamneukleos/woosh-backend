@@ -50,7 +50,9 @@ export class DataExportService {
           include: {
             portfolioItems: true,
             ratePackages: true,
-            financialDocuments: true,
+            // Creator view: Woosh's commission (charged to the brand) is never exported to
+            // the creator. Brand receipts name the creator but carry the brand's fee.
+            financialDocuments: { omit: { feeAmount: true } },
             payoutAccount: {
               select: {
                 id: true,
@@ -88,8 +90,14 @@ export class DataExportService {
               include: {
                 campaign: { select: { id: true, title: true, brandId: true } },
                 deliverables: { include: { submissions: true } },
+                // Creator view: compensation and payouts only. Reservation, refund and
+                // commission rows include the brand's commission, so only payouts are shown.
                 obligations: {
-                  include: { transactions: true, disputes: true },
+                  omit: { platformFee: true, platformFeeRateBps: true },
+                  include: {
+                    transactions: { where: { type: 'PAYOUT' } },
+                    disputes: true,
+                  },
                 },
               },
             },

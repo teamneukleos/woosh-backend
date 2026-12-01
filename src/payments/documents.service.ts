@@ -38,6 +38,19 @@ function presentDocument(document: {
   };
 }
 
+/**
+ * A creator's view of a financial document (their statements, and the payout receipts they
+ * appear on): compensation and payout only. Woosh's commission, which is charged to the
+ * brand, is never shown to the creator.
+ */
+function presentDocumentForCreator(
+  document: Parameters<typeof presentDocument>[0],
+) {
+  const { feeAmount, ...creatorView } = presentDocument(document);
+  void feeAmount;
+  return creatorView;
+}
+
 @Injectable()
 export class DocumentsService {
   constructor(
@@ -51,7 +64,7 @@ export class DocumentsService {
       orderBy: { generatedAt: 'desc' },
       take: 50,
     });
-    return rows.map(presentDocument);
+    return rows.map(presentDocumentForCreator);
   }
 
   async listBrand(userId: string, brandId: string) {
@@ -78,7 +91,14 @@ export class DocumentsService {
       documentBrandId: document.brandId,
     });
     if (!allowed) throw new ForbiddenException('You cannot access this document.');
-    return presentDocument(document);
+    // Admins and the brand's own team see the full document; anyone else allowed in is the
+    // creator it names, who sees no commission.
+    const fullView =
+      actor.isPlatformAdmin ||
+      (!!document.brandId && actor.brandIds.includes(document.brandId));
+    return fullView
+      ? presentDocument(document)
+      : presentDocumentForCreator(document);
   }
 
   async pdfForActor(documentId: string, userId: string) {
@@ -121,10 +141,6 @@ export class DocumentsService {
       (sum, row) => sum + presentMoney(row.grossAmount),
       0,
     );
-    const fee = obligations.reduce(
-      (sum, row) => sum + presentMoney(row.platformFee),
-      0,
-    );
     const net = obligations.reduce(
       (sum, row) => sum + presentMoney(row.netAmount),
       0,
@@ -143,7 +159,6 @@ export class DocumentsService {
         campaign: row.participant.campaign.title,
         brand: row.participant.campaign.brand.name,
         gross: presentMoney(row.grossAmount),
-        fee: presentMoney(row.platformFee),
         net: presentMoney(row.netAmount),
         currency: row.currency,
       })),
@@ -159,7 +174,8 @@ export class DocumentsService {
         periodEnd,
         currency,
         grossAmount: gross,
-        feeAmount: fee,
+        // Woosh's commission is charged to the brand, never deducted from the creator.
+        feeAmount: 0,
         netAmount: net,
         dedupeKey,
         snapshot,
@@ -167,12 +183,12 @@ export class DocumentsService {
       update: {
         currency,
         grossAmount: gross,
-        feeAmount: fee,
+        feeAmount: 0,
         netAmount: net,
         snapshot,
         generatedAt: new Date(),
       },
     });
-    return presentDocument(document);
+    return presentDocumentForCreator(document);
   }
 }
