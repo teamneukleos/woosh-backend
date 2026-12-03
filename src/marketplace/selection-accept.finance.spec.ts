@@ -116,7 +116,7 @@ describeWithDb('SelectionService.accept (real database)', () => {
     });
 
     await expect(selection.accept(owner.id, application.id)).rejects.toThrow(
-      'Insufficient brand funds',
+      'Your available balance is ₦5,000, but accepting this creator requires ₦40,000',
     );
 
     expect(await prisma.campaign.count()).toBe(0);
@@ -227,7 +227,7 @@ describeWithDb('SelectionService.accept (real database)', () => {
       await selection.agreeOffer(creator.user.id, counter.id);
 
       await expect(selection.accept(owner.id, application.id)).rejects.toThrow(
-        'Insufficient brand funds. Need ₦30,000',
+        'Your available balance is ₦20,000, but accepting this creator requires ₦30,000',
       );
 
       expect(await prisma.campaign.count()).toBe(0);

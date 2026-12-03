@@ -1,4 +1,4 @@
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 
 /**
  * Woosh's platform commission.
@@ -75,11 +75,57 @@ export function approvalLimitExceeded(
 ) {
   const breakdown =
     priced.platformFee > 0
-      ? ` (₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh commission)`
+      ? ` (₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh platform fee)`
       : '';
   return new ForbiddenException(
     `Total ₦${priced.brandTotal.toLocaleString()}${breakdown} exceeds manager threshold ₦${limit.toLocaleString()}. An owner or finance user must accept.`,
   );
+}
+
+/** ₦100,000 / ₦358.33 (Nigerian grouping; kobo only when there are any). */
+export function formatMoney(amount: number, currency = 'NGN') {
+  const value = amount.toLocaleString('en-NG', {
+    minimumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return currency === 'NGN' ? `₦${value}` : `${currency} ${value}`;
+}
+
+export const INSUFFICIENT_FUNDS = 'INSUFFICIENT_FUNDS';
+
+/**
+ * The wallet cannot cover the full commitment (compensation + platform fee). Everything
+ * comes from the pricing that would have been reserved, so it follows the configured rate
+ * and the platform fee rounding; the shortfall is exact to the kobo.
+ */
+export function insufficientFunds(
+  priced: ReturnType<typeof priceCommission>,
+  availableBalance: number,
+  currency: string,
+) {
+  const shortfall = fromKobo(
+    Math.max(0, toKobo(priced.brandTotal) - toKobo(availableBalance)),
+  );
+  const rate = `${(priced.rateBps / 100).toLocaleString('en-NG', { maximumFractionDigits: 2 })}%`;
+  return new BadRequestException({
+    statusCode: 400,
+    error: 'Bad Request',
+    code: INSUFFICIENT_FUNDS,
+    message:
+      `Your available balance is ${formatMoney(availableBalance, currency)}, but accepting this creator requires ` +
+      `${formatMoney(priced.brandTotal, currency)}, including the Woosh platform fee of ` +
+      `${formatMoney(priced.platformFee, currency)} (${rate}). ` +
+      `Please add ${formatMoney(shortfall, currency)} to your wallet to continue.`,
+    details: {
+      currency,
+      availableBalance: fromKobo(toKobo(availableBalance)),
+      creatorCompensation: priced.gross,
+      platformFee: priced.platformFee,
+      platformFeeRateBps: priced.rateBps,
+      totalRequired: priced.brandTotal,
+      shortfall,
+    },
+  });
 }
 
 type Money = { toNumber?: () => number } | number;

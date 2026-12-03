@@ -272,7 +272,7 @@ describeWithDb('Brand payment breakdowns (real database)', () => {
           expectedCommissionRateBps: quote.commissionRateBps,
         }),
       ).rejects.toThrow(
-        'Accepting now reserves ₦120,000 (₦100,000 creator compensation + ₦20,000 Woosh commission at 20%)',
+        'Accepting now reserves ₦120,000 (₦100,000 creator compensation + ₦20,000 Woosh platform fee at 20%)',
       );
       await nothingReserved(brand.id, application.id);
 
@@ -320,6 +320,74 @@ describeWithDb('Brand payment breakdowns (real database)', () => {
       expect(await walletBalance(prisma, brand.id)).toBe(
         1_000_000 - quote.total,
       );
+    });
+  });
+
+  describe('applicants list and fee policy', () => {
+    it('quotes each applicant on the brand applicants list with the accept rule', async () => {
+      await setRate(15);
+      const { owner, brand } = await createFundedBrand(prisma, 0);
+      const fixed = await createCreator(prisma);
+      const negotiating = await createCreator(prisma);
+      // Campaign budget (brief rate) is not the basis once a compensation is agreed.
+      const { application: fixedApp } = await createApplication(prisma, {
+        brandId: brand.id,
+        creatorProfileId: fixed.profile.id,
+        rate: 500_000,
+      });
+      await prisma.offer.create({
+        data: {
+          applicationId: fixedApp.id,
+          amount: 300_000,
+          status: 'AGREED',
+          createdById: owner.id,
+        },
+      });
+      const { application: openApp } = await createApplication(prisma, {
+        brandId: brand.id,
+        creatorProfileId: negotiating.profile.id,
+        rate: 500_000,
+      });
+      await prisma.offer.create({
+        data: {
+          applicationId: openApp.id,
+          amount: 200_000,
+          status: 'COUNTERED',
+          createdById: owner.id,
+        },
+      });
+
+      const rows = await briefs.listActiveApplications(owner.id, brand.id);
+      const byId = new Map(rows.map((row) => [row.id, row]));
+
+      expect(byId.get(fixedApp.id)!.brandPayment).toEqual({
+        basis: 'quote',
+        currency: 'NGN',
+        creatorCompensation: 300_000,
+        commission: 45_000,
+        commissionRateBps: 1_500,
+        total: 345_000,
+        compensationBasis: 'agreed_offer',
+        awaitingAgreement: false,
+      });
+      expect(byId.get(openApp.id)!.brandPayment).toMatchObject({
+        compensationBasis: 'pending_offer',
+        awaitingAgreement: true,
+      });
+      expect(allKeys(rows).has('rateAmount')).toBe(false);
+    });
+
+    it('tells brand members and admins the current rate, and refuses creators', async () => {
+      await setRate(12.5);
+      const { owner } = await createFundedBrand(prisma, 0);
+      const creator = await createCreator(prisma);
+
+      expect(await briefs.commissionPolicy(owner.id)).toEqual({
+        commissionRateBps: 1_250,
+      });
+      await expect(
+        briefs.commissionPolicy(creator.user.id),
+      ).rejects.toMatchObject({ status: 403 });
     });
   });
 });

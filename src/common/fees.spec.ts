@@ -1,4 +1,6 @@
 import {
+  formatMoney,
+  insufficientFunds,
   obligationBrandTotal,
   percentToCommissionBps,
   priceCommission,
@@ -98,5 +100,24 @@ describe('obligationBrandTotal', () => {
         platformFee: { toNumber: () => 0.2 },
       }),
     ).toBe(0.3);
+  });
+});
+
+describe('insufficientFunds', () => {
+  it('formats naira with Nigerian grouping and kobo only when present', () => {
+    expect(formatMoney(112_000)).toBe('₦112,000');
+    expect(formatMoney(358.33)).toBe('₦358.33');
+    expect(formatMoney(5, 'USD')).toBe('USD 5');
+  });
+
+  it('never reports a negative shortfall', () => {
+    const body = insufficientFunds(
+      priceCommission(100_000, 1_200),
+      200_000,
+      'NGN',
+    ).getResponse() as {
+      details: { shortfall: number };
+    };
+    expect(body.details.shortfall).toBe(0);
   });
 });

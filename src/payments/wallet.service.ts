@@ -10,6 +10,7 @@ import { randomUUID } from 'crypto';
 import {
   approvalLimitExceeded,
   asNumber,
+  insufficientFunds,
   obligationBrandTotal,
   priceCommission,
 } from '../common/fees';
@@ -563,7 +564,7 @@ export class WalletService {
           input.expectedCommissionRateBps !== priced.rateBps;
         if (totalChanged || rateChanged) {
           throw new ConflictException(
-            `The amount changed since you reviewed it. Accepting now reserves ₦${required.toLocaleString()} (₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh commission at ${priced.rateBps / 100}%). Review the new total and accept again.`,
+            `The amount changed since you reviewed it. Accepting now reserves ₦${required.toLocaleString()} (₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh platform fee at ${priced.rateBps / 100}%). Review the new total and accept again.`,
           );
         }
         if (input.approvalLimit != null && required > input.approvalLimit) {
@@ -573,14 +574,11 @@ export class WalletService {
         const current = await tx.brandWallet.findUniqueOrThrow({
           where: { id: wallet.id },
         });
-        if (Number(current.balance) < required) {
-          const breakdown =
-            priced.platformFee > 0
-              ? `₦${priced.gross.toLocaleString()} creator compensation + ₦${priced.platformFee.toLocaleString()} Woosh commission`
-              : 'creator compensation';
-          throw new BadRequestException(
-            `Insufficient brand funds. Need ₦${required.toLocaleString()} (${breakdown}); wallet has ₦${Number(current.balance).toLocaleString()}. Top up the wallet first.`,
-          );
+        // The full commitment (compensation + platform fee) must be covered, compared in
+        // kobo. Nothing has been written yet, so refusing reserves nothing.
+        const balance = asNumber(current.balance) ?? 0;
+        if (Math.round(balance * 100) < Math.round(required * 100)) {
+          throw insufficientFunds(priced, balance, input.currency);
         }
 
         const created = await tx.paymentObligation.create({

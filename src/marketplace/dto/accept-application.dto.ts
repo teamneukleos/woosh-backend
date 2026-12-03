@@ -8,7 +8,7 @@ import { IsInt, IsNumber, IsOptional, Max, Min } from 'class-validator';
 export class AcceptApplicationDto {
   @ApiPropertyOptional({
     description:
-      'Total the brand confirmed (creator compensation + Woosh commission), in major units.',
+      'Total the brand confirmed (creator compensation + Woosh platform fee), in major units.',
   })
   @IsOptional()
   @IsNumber({ allowNaN: false, allowInfinity: false, maxDecimalPlaces: 2 })
