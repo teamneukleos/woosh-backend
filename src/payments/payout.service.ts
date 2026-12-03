@@ -10,6 +10,7 @@ import { asNumber, obligationBrandTotal } from '../common/fees';
 import {
   assertProductionPaymentConfiguration,
   canTransitionObligation,
+  immediatePayoutReleaseEnabled,
   providerMoneyMatches,
 } from '../common/payments-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
@@ -78,6 +79,46 @@ function isAuthorizedRecovery(
   if (!attempt || !CONFIRMED_UNPAID.includes(attempt.status)) return false;
   const meta = attemptMeta(attempt);
   return Boolean(meta.paystackOutcome && meta.recoveryAuthorized);
+}
+
+/**
+ * TEMPORARY (WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE): whether the creator's Withdraw action
+ * should be offered. Mirrors initiatePayout's own checks (it re-checks everything, plus
+ * reserved funds, when the creator actually withdraws). Always false with the flag off.
+ */
+function creatorCanWithdraw(
+  obligation: {
+    status: string;
+    availableAt: Date | null;
+    disputes?: Array<{ status: string }>;
+    transactions?: Array<{
+      type: string;
+      status: string;
+      metadata: Prisma.JsonValue;
+      createdAt: Date;
+    }>;
+  },
+  account: { verifiedAt: Date | null; recipientCode: string | null } | null,
+  now = new Date(),
+) {
+  if (!immediatePayoutReleaseEnabled()) return false;
+  if (!account?.verifiedAt || !account.recipientCode) return false;
+  if (!obligation.availableAt || obligation.availableAt > now) return false;
+  if (
+    obligation.disputes?.some((row) =>
+      ['OPEN', 'UNDER_REVIEW'].includes(row.status),
+    )
+  ) {
+    return false;
+  }
+  if (obligation.status === 'APPROVED') return true;
+  if (obligation.status !== 'FAILED') return false;
+  // A failed payout may be retried unless Paystack confirmed the failure and no admin
+  // has authorised a new attempt (manual recovery).
+  const latest = (obligation.transactions ?? [])
+    .filter((row) => row.type === 'PAYOUT')
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+  return !needsManualRecovery(latest);
 }
 
 function manualRecoveryRequired() {
@@ -163,7 +204,13 @@ export class PayoutService {
       },
       orderBy: { createdAt: 'desc' },
     });
-    return rows.map((row) => presentObligationForCreator(row));
+    const account = await this.prisma.creatorPayoutAccount.findUnique({
+      where: { creatorProfileId },
+      select: { verifiedAt: true, recipientCode: true },
+    });
+    return rows.map((row) =>
+      presentObligationForCreator(row, creatorCanWithdraw(row, account)),
+    );
   }
 
   async listBrandPayments(brandId: string) {
@@ -190,7 +237,13 @@ export class PayoutService {
       userId,
     );
     return side === 'creator'
-      ? presentObligationForCreator(obligation)
+      ? presentObligationForCreator(
+          obligation,
+          creatorCanWithdraw(
+            obligation,
+            obligation.participant.creator.payoutAccount,
+          ),
+        )
       : presentObligation(obligation);
   }
 
@@ -211,6 +264,12 @@ export class PayoutService {
     obligationId: string;
     actorUserId?: string;
     automated?: boolean;
+    /**
+     * TEMPORARY (WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE): the creator withdrawing their own
+     * earnings. Only allowed while the flag is on, and only for their own payment.
+     * Every other check below still applies.
+     */
+    creatorProfileId?: string;
   }): Promise<{ mode: 'paystack' | 'test'; status: PayoutOutcome; reference?: string }> {
     requirePaymentConfig();
     const obligation = await this.prisma.paymentObligation.findUnique({
@@ -226,7 +285,23 @@ export class PayoutService {
     });
     if (!obligation) throw new NotFoundException('Payment not found.');
     const brandId = obligation.participant.campaign.brandId;
-    if (!input.automated) {
+    if (input.creatorProfileId) {
+      if (!immediatePayoutReleaseEnabled()) {
+        throw new ForbiddenException('Creator withdrawals are not enabled.');
+      }
+      if (obligation.participant.creatorProfileId !== input.creatorProfileId) {
+        throw new ForbiddenException(
+          'You can only withdraw your own earnings.',
+        );
+      }
+    } else if (!input.automated) {
+      if (immediatePayoutReleaseEnabled()) {
+        // Testing mode: creators start their own transfers. Brand/admin releases would
+        // pay out on the creator's behalf, so they are refused until the flag is off.
+        throw new BadRequestException(
+          'Creators withdraw their own earnings while immediate-withdrawal testing is on.',
+        );
+      }
       if (!input.actorUserId) throw new ForbiddenException('Finance access required.');
       await this.workspace.requireBrandPermission(input.actorUserId, brandId, 'payments.approve');
     }
@@ -670,6 +745,18 @@ export class PayoutService {
   }
 
   async processAutomaticReleases(now = new Date()) {
+    // TEMPORARY: while immediate-withdrawal testing is on, creators start their own
+    // transfers, so the scheduled/admin release run sends nothing. Reconciliation of
+    // in-flight transfers (reconcileProcessing) is separate and keeps running.
+    if (immediatePayoutReleaseEnabled()) {
+      return {
+        queued: 0,
+        missingAccount: 0,
+        failed: 0,
+        manualRecovery: 0,
+        paused: true as const,
+      };
+    }
     const eligible = await this.prisma.paymentObligation.findMany({
       where: {
         status: { in: ['APPROVED', 'FAILED'] },

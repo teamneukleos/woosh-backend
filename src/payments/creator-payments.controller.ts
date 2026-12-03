@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -65,6 +65,19 @@ export class CreatorPaymentsController {
   })
   earnings(@CurrentCreatorId() creatorProfileId: string) {
     return this.payouts.listCreatorEarnings(creatorProfileId);
+  }
+
+  @Post('earnings/:id/withdraw')
+  @ApiOperation({
+    summary: 'Withdraw released earnings (temporary testing mode)',
+    description:
+      'Only while WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE is on, and only for the creator’s own payment. Runs the normal payout: approved and released, no open dispute, reserved funds, verified payout account, one transfer per reference. Paid only after Paystack confirms.',
+  })
+  withdraw(
+    @CurrentCreatorId() creatorProfileId: string,
+    @Param('id') id: string,
+  ) {
+    return this.payouts.initiatePayout({ obligationId: id, creatorProfileId });
   }
 
   @Get('documents')

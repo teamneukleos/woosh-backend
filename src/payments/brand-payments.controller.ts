@@ -95,7 +95,7 @@ export class BrandPaymentsController {
   @ApiOperation({
     summary: 'Release a creator payout after the 72-hour window',
     description:
-      'Requires APPROVED or FAILED, availableAt in the past, no open dispute, and a verified payout account. Without Paystack this marks PAID in test mode. With Paystack it starts a transfer and waits for the webhook.',
+      'Refused while WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE is on (creators withdraw themselves). Requires APPROVED or FAILED, availableAt in the past, no open dispute, and a verified payout account. Without Paystack this marks PAID in test mode. With Paystack it starts a transfer and waits for the webhook.',
   })
   async release(
     @CurrentUser() user: { id: string },
