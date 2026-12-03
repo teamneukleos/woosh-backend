@@ -33,3 +33,38 @@ describe('earningsStage', () => {
     }
   });
 });
+
+describe('earningsStage with temporary immediate withdrawals', () => {
+  const FLAG = 'WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE';
+  const original = process.env[FLAG];
+  afterEach(() => {
+    if (original === undefined) delete process.env[FLAG];
+    else process.env[FLAG] = original;
+  });
+
+  it('shows released, untransferred earnings as ready (not processing) when on', () => {
+    process.env[FLAG] = 'true';
+    expect(earningsStage({ status: 'APPROVED', availableAt: past }, now)).toBe(
+      'ready',
+    );
+    expect(
+      earningsStage({ status: 'APPROVED', availableAt: future }, now),
+    ).toBe('pending');
+    expect(
+      earningsStage({ status: 'PROCESSING', availableAt: past }, now),
+    ).toBe('processing');
+    expect(earningsStage({ status: 'PAID', availableAt: past }, now)).toBe(
+      'paid',
+    );
+    expect(earningsStage({ status: 'FAILED', availableAt: past }, now)).toBe(
+      'attention',
+    );
+  });
+
+  it('keeps the original processing stage when off', () => {
+    delete process.env[FLAG];
+    expect(earningsStage({ status: 'APPROVED', availableAt: past }, now)).toBe(
+      'processing',
+    );
+  });
+});
