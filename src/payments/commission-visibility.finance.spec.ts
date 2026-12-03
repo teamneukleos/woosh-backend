@@ -176,8 +176,26 @@ describeWithDb(
       });
 
       it('documents and statements never carry the commission for the creator', async () => {
-        const { owner, creator } = await paidHire();
+        const { owner, brand, creator } = await paidHire();
         const now = new Date();
+        // A statement generated before Stage 2 stored a per-line fee.
+        await prisma.financialDocument.create({
+          data: {
+            documentNumber: 'WO-STMT-LEGACY',
+            type: 'CREATOR_STATEMENT',
+            creatorProfileId: creator.profile.id,
+            currency: 'NGN',
+            grossAmount: 100_000,
+            feeAmount: 0,
+            netAmount: 100_000,
+            dedupeKey: 'statement:legacy',
+            snapshot: {
+              lines: [
+                { campaign: 'Old', gross: 100_000, fee: 0, net: 100_000 },
+              ],
+            },
+          },
+        });
 
         const statement = await documents.createCreatorStatement(
           creator.profile.id,
@@ -196,11 +214,15 @@ describeWithDb(
         );
 
         for (const view of [statement, ...listed, creatorReceipt]) {
-          expect(allKeys(view).has('feeAmount')).toBe(false);
-          expect(allKeys(view).has('fee')).toBe(false);
-          expect(view.grossAmount).toBe(COMPENSATION);
-          expect(view.netAmount).toBe(COMPENSATION);
+          for (const key of ['feeAmount', 'fee', 'feeRateBps', 'brandTotal']) {
+            expect(allKeys(view).has(key)).toBe(false);
+          }
+          if (view.documentNumber !== 'WO-STMT-LEGACY') {
+            expect(view.grossAmount).toBe(COMPENSATION);
+            expect(view.netAmount).toBe(COMPENSATION);
+          }
         }
+        expect(JSON.stringify(listed)).not.toContain('575000');
         expect(Buffer.from(creatorPdf.bytes).subarray(0, 4).toString()).toBe(
           '%PDF',
         );
@@ -212,7 +234,28 @@ describeWithDb(
 
         // The brand's own receipt keeps the commission.
         const brandReceipt = await documents.getForActor(receipt.id, owner.id);
-        expect(brandReceipt).toMatchObject({ feeAmount: 75_000 });
+        expect(brandReceipt).toMatchObject({
+          feeAmount: 75_000,
+          feeRateBps: 1_500,
+          brandTotal: 575_000,
+        });
+        const [listedForBrand] = await documents.listBrand(owner.id, brand.id);
+        expect(listedForBrand).toMatchObject({
+          feeRateBps: 1_500,
+          brandTotal: 575_000,
+        });
+        // A receipt whose payment link was removed shows no rate rather than a guess.
+        await prisma.financialDocument.update({
+          where: { id: receipt.id },
+          data: { obligationId: null },
+        });
+        expect(await documents.getForActor(receipt.id, owner.id)).toMatchObject(
+          {
+            feeAmount: 75_000,
+            feeRateBps: null,
+            brandTotal: 575_000,
+          },
+        );
       });
     });
 
@@ -272,7 +315,7 @@ describeWithDb(
         await expect(
           selection.accept(manager.id, application.id),
         ).rejects.toThrow(
-          'Total ₦528,000 (₦480,000 creator compensation + ₦48,000 Woosh commission) exceeds manager threshold ₦500,000',
+          'Total ₦528,000 (₦480,000 creator compensation + ₦48,000 Woosh platform fee) exceeds manager threshold ₦500,000',
         );
         expect(await prisma.paymentObligation.count()).toBe(0);
         expect(await prisma.campaign.count()).toBe(0);

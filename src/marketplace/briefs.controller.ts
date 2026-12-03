@@ -55,6 +55,16 @@ export class BriefsController {
     return this.briefs.listActiveApplications(user.id, headerBrandId || brandId);
   }
 
+  @Get('commission-policy')
+  @ApiOperation({
+    summary: 'Current Woosh platform fee rate for brands',
+    description:
+      'Brand/agency members and platform admins. The fee is charged to the brand on top of the compensation agreed with each creator; the exact amount is shown and snapshotted when a creator is accepted.',
+  })
+  commissionPolicy(@CurrentUser() user: { id: string }) {
+    return this.briefs.commissionPolicy(user.id);
+  }
+
   @Post()
   @RequirePermission('briefs.manage')
   @ApiOperation({

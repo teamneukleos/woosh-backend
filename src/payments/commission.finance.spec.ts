@@ -312,7 +312,7 @@ describeWithDb('Platform commission (real database, mocked Paystack)', () => {
       const { owner, brand, application } = await hire({ balance: 570_000 });
 
       await expect(selection.accept(owner.id, application.id)).rejects.toThrow(
-        'Insufficient brand funds. Need ₦575,000 (₦500,000 creator compensation + ₦75,000 Woosh commission)',
+        'Your available balance is ₦570,000, but accepting this creator requires ₦575,000, including the Woosh platform fee of ₦75,000 (15%). Please add ₦5,000 to your wallet to continue.',
       );
 
       expect(await walletBalance(prisma, brand.id)).toBe(570_000);

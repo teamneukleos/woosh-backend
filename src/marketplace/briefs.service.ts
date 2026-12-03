@@ -82,6 +82,42 @@ function parseDeadline(value: string) {
     : new Date(value);
 }
 
+type ApplicationQuote = BrandPaymentBreakdown & {
+  compensationBasis: AcceptCompensation['basis'];
+  awaitingAgreement: boolean;
+};
+
+/**
+ * What accepting this application would reserve now: the same compensation rule as accept
+ * (acceptCompensation) priced at the given rate by the single commission calculation.
+ * Brand-facing only. Null when no compensation is known yet.
+ */
+function quoteApplication(
+  application: {
+    currency: string;
+    proposedRate: Prisma.Decimal | null;
+    offers: ReadonlyArray<{
+      status: string;
+      amount: Prisma.Decimal;
+      createdAt: Date;
+    }>;
+  },
+  briefRateAmount: Prisma.Decimal | null,
+  rateBps: number,
+): ApplicationQuote | null {
+  const terms = acceptCompensation({
+    offers: application.offers,
+    proposedRate: application.proposedRate,
+    brief: { rateAmount: briefRateAmount },
+  });
+  if (terms.amount == null) return null;
+  return {
+    ...quotedBreakdown(terms.amount, rateBps, application.currency),
+    compensationBasis: terms.basis,
+    awaitingAgreement: terms.awaitingAgreement,
+  };
+}
+
 @Injectable()
 export class BriefsService {
   constructor(
@@ -471,10 +507,15 @@ export class BriefsService {
             avatarStatus: true,
           },
         },
-        brief: { select: { id: true, title: true, status: true } },
+        brief: {
+          select: { id: true, title: true, status: true, rateAmount: true },
+        },
+        offers: { select: { status: true, amount: true, createdAt: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
+    // Brand-only list: what accepting each creator would reserve, at the current rate.
+    const rateBps = await applicableCommissionBps(this.prisma, brandId);
     return applications.map((application) => ({
       id: application.id,
       status: application.status,
@@ -482,8 +523,33 @@ export class BriefsService {
       currency: application.currency,
       createdAt: application.createdAt,
       creator: application.creator,
-      brief: application.brief,
+      brief: {
+        id: application.brief.id,
+        title: application.brief.title,
+        status: application.brief.status,
+      },
+      brandPayment: quoteApplication(
+        application,
+        application.brief.rateAmount,
+        rateBps,
+      ),
     }));
+  }
+
+  /**
+   * The current global commission rate, for brands planning a brief (e.g. the brief
+   * composer's fee disclosure). Brand/agency members and platform admins only: creators
+   * never see the commission charged to brands.
+   */
+  async commissionPolicy(userId: string) {
+    const actor = await this.workspace.getWorkActor(userId);
+    if (!actor.isPlatformAdmin && actor.brandIds.length === 0) {
+      throw new ForbiddenException('Brand access required.');
+    }
+    const brandId = actor.brandIds[0] ?? '';
+    return {
+      commissionRateBps: await applicableCommissionBps(this.prisma, brandId),
+    };
   }
 
   async get(userId: string, briefId: string) {
@@ -669,11 +735,7 @@ export class BriefsService {
     );
     const payments = new Map<
       string,
-      | (BrandPaymentBreakdown & {
-          compensationBasis?: AcceptCompensation['basis'];
-          awaitingAgreement?: boolean;
-        })
-      | null
+      BrandPaymentBreakdown | ApplicationQuote | null
     >();
     for (const application of brief.applications) {
       const reserved =
@@ -691,20 +753,9 @@ export class BriefsService {
         payments.set(application.id, null);
         continue;
       }
-      const terms = acceptCompensation({
-        offers: application.offers,
-        proposedRate: application.proposedRate,
-        brief,
-      });
       payments.set(
         application.id,
-        terms.amount == null
-          ? null
-          : {
-              ...quotedBreakdown(terms.amount, rateBps, application.currency),
-              compensationBasis: terms.basis,
-              awaitingAgreement: terms.awaitingAgreement,
-            },
+        quoteApplication(application, brief.rateAmount, rateBps),
       );
     }
     return { rateBps, payments };

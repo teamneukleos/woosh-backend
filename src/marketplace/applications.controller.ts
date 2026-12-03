@@ -30,7 +30,7 @@ export class ApplicationsController {
   @ApiOperation({
     summary: 'Accept a creator (fund-before-select)',
     description:
-      'Reserves the creator compensation plus Woosh commission from the brand wallet into a COMMITTED obligation. Fails and rolls back if the wallet cannot cover the total. If offers exist, one must be AGREED first. If expectedTotal / expectedCommissionRateBps are sent and no longer match, returns 409 and reserves nothing.',
+      'Reserves the creator compensation plus the Woosh platform fee from the brand wallet into a COMMITTED obligation. Fails and rolls back if the wallet cannot cover the total. If offers exist, one must be AGREED first. If expectedTotal / expectedCommissionRateBps are sent and no longer match, returns 409 and reserves nothing.',
   })
   accept(
     @CurrentUser() user: { id: string },
