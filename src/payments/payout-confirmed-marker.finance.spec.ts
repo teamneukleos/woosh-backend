@@ -17,6 +17,7 @@ import {
   createTestPrisma,
   describeWithDb,
   resetDatabase,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import {
   initiateTransfer,
@@ -107,10 +108,7 @@ describeWithDb(
         new PaystackError('Transfer not found', 404),
       );
       await expect(
-        payouts.initiatePayout({
-          obligationId: obligation.id,
-          actorUserId: owner.id,
-        }),
+        withdrawAsCreator(prisma, payouts, obligation.id),
       ).rejects.toThrow();
       const [attempt] = await prisma.ledgerTransaction.findMany({
         where: { obligationId: obligation.id, type: 'PAYOUT' },
@@ -155,10 +153,8 @@ describeWithDb(
       });
 
       expect((await attemptMeta(reference)).paystackOutcome).toBe('failed');
-      const result = await payouts.processAutomaticReleases(LATER());
-      expect(result.manualRecovery).toBe(1);
       await expect(
-        payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+        withdrawAsCreator(prisma, payouts, obligationId),
       ).rejects.toThrow(/manual recovery/i);
       expect(transfer).toHaveBeenCalledTimes(1);
 
@@ -178,7 +174,7 @@ describeWithDb(
       verify.mockResolvedValue(record(reference, 'failed'));
 
       await expect(
-        payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+        withdrawAsCreator(prisma, payouts, obligationId),
       ).rejects.toThrow(/manual recovery/i);
 
       expect((await attemptMeta(reference)).paystackOutcome).toBe('failed');
@@ -224,7 +220,7 @@ describeWithDb(
       const { owner, obligationId, reference } = await failedWithoutMarker();
       verify.mockRejectedValue(new PaystackError('Transfer not found', 404));
 
-      await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+      await withdrawAsCreator(prisma, payouts, obligationId);
 
       expect(transfer).toHaveBeenCalledTimes(2);
       expect(

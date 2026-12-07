@@ -18,6 +18,7 @@ import {
   describeWithDb,
   resetDatabase,
   walletBalance,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { DisputesService } from './disputes.service';
 import {
@@ -108,10 +109,7 @@ describeWithDb(
         new PaystackError('Transfer not found', 404),
       );
       await expect(
-        payouts.initiatePayout({
-          obligationId: obligation.id,
-          actorUserId: owner.id,
-        }),
+        withdrawAsCreator(prisma, payouts, obligation.id),
       ).rejects.toThrow();
       const admin = await prisma.user.create({
         data: {
@@ -153,7 +151,7 @@ describeWithDb(
         owner.id,
       );
       // ...then the release job claimed it and sent the transfer.
-      await payouts.initiatePayout({ obligationId, automated: true });
+      await withdrawAsCreator(prisma, payouts, obligationId);
       expect((await obligation(obligationId)).status).toBe('PROCESSING');
       jest
         .spyOn(payouts, 'requireObligationAccess')
@@ -256,22 +254,20 @@ describeWithDb(
         await prisma.ledgerTransaction.count({ where: { type: 'REFUND' } }),
       ).toBe(1);
       // And nothing can pay it afterwards.
-      await payouts.processAutomaticReleases(
-        new Date(Date.now() + 60 * 60 * 1000),
-      );
+      await expect(
+        withdrawAsCreator(prisma, payouts, obligationId),
+      ).rejects.toThrow('Cannot payout from status REVERSED.');
       expect(transfer).toHaveBeenCalledTimes(1);
     });
 
-    it('a payment frozen by a dispute is never picked up by the release job', async () => {
+    it('a payment frozen by a dispute cannot be withdrawn', async () => {
       const { owner, obligationId } = await failedPayment();
       await openDelayDispute(owner.id, obligationId);
       verify.mockRejectedValue(new PaystackError('Transfer not found', 404));
 
-      const result = await payouts.processAutomaticReleases(
-        new Date(Date.now() + 60 * 60 * 1000),
-      );
-
-      expect(result.queued).toBe(0);
+      await expect(
+        withdrawAsCreator(prisma, payouts, obligationId),
+      ).rejects.toThrow('Cannot payout from status DISPUTED.');
       expect(transfer).toHaveBeenCalledTimes(1);
       expect((await obligation(obligationId)).status).toBe('DISPUTED');
     });

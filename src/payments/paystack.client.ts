@@ -20,6 +20,29 @@ export class PaystackError extends Error {
   }
 }
 
+/** Upper bound for one Paystack API call. Override with PAYSTACK_TIMEOUT_MS. */
+const DEFAULT_PAYSTACK_TIMEOUT_MS = 20_000;
+
+export function paystackTimeoutMs() {
+  const configured = Number(process.env.PAYSTACK_TIMEOUT_MS);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_PAYSTACK_TIMEOUT_MS;
+}
+
+/**
+ * A Paystack call that did not answer in time. The outcome is UNKNOWN: Paystack may still
+ * have acted on it. Deliberately not a PaystackError, so payout code treats it as
+ * ambiguous (never a definite failure): the transfer stays PROCESSING under its reference
+ * until Paystack confirms the result. Nothing is retried here.
+ */
+export class PaystackTimeoutError extends Error {
+  constructor(path: string, timeoutMs: number) {
+    super(`Paystack did not respond to ${path} within ${timeoutMs}ms`);
+    this.name = 'PaystackTimeoutError';
+  }
+}
+
 export function paystackCustomerNotFound(error: unknown) {
   if (!(error instanceof PaystackError)) return false;
   const message = error.message.toLowerCase();
@@ -51,20 +74,26 @@ async function paystackFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const secret = process.env.PAYSTACK_SECRET_KEY?.trim();
   if (!secret) throw new Error('Paystack is not configured');
 
-  const res = await fetch(`${PAYSTACK_BASE}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${secret}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
-
-  const json = (await res.json()) as {
-    status: boolean;
-    message: string;
-    data: T;
-  };
+  const timeoutMs = paystackTimeoutMs();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  let res: Response;
+  let json: { status: boolean; message: string; data: T };
+  try {
+    // The signal also bounds reading the response body.
+    res = await fetch(`${PAYSTACK_BASE}${path}`, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+    });
+    json = (await res.json()) as typeof json;
+  } catch (error) {
+    if (timeout.aborted) throw new PaystackTimeoutError(path, timeoutMs);
+    throw error;
+  }
 
   if (!res.ok || !json.status) {
     throw new PaystackError(json.message || `Paystack error ${res.status}`, res.status);

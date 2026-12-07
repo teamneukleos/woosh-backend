@@ -2,10 +2,8 @@ import {
   canAccessFinancialDocument,
   canTransitionObligation,
   disputeWindowOpen,
-  immediatePayoutReleaseEnabled,
   payoutReleaseAt,
   providerMoneyMatches,
-  scheduledPayoutReleaseAt,
 } from './payments-policy';
 
 describe('payment obligation policy', () => {
@@ -69,35 +67,25 @@ describe('payment obligation policy', () => {
   });
 });
 
-describe('temporary immediate payout release flag', () => {
-  const FLAG = 'WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE';
-  const original = process.env[FLAG];
+describe('72-hour hold', () => {
+  const RETIRED_FLAG = 'WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE';
+  const original = process.env[RETIRED_FLAG];
   afterEach(() => {
-    if (original === undefined) delete process.env[FLAG];
-    else process.env[FLAG] = original;
+    if (original === undefined) delete process.env[RETIRED_FLAG];
+    else process.env[RETIRED_FLAG] = original;
   });
   const approvedAt = new Date('2026-12-03T10:00:00.000Z');
 
-  it('is off by default and keeps the 72-hour hold', () => {
-    delete process.env[FLAG];
-    expect(immediatePayoutReleaseEnabled()).toBe(false);
-    expect(scheduledPayoutReleaseAt(approvedAt).toISOString()).toBe(
-      '2026-12-06T10:00:00.000Z',
-    );
-  });
-
-  it('releases at approval time only when set to "true"', () => {
-    process.env[FLAG] = 'true';
-    expect(immediatePayoutReleaseEnabled()).toBe(true);
-    expect(scheduledPayoutReleaseAt(approvedAt)).toEqual(approvedAt);
-    // The 72-hour calculation itself is unchanged.
+  it('always ends exactly 72 hours after approval', () => {
     expect(payoutReleaseAt(approvedAt).toISOString()).toBe(
       '2026-12-06T10:00:00.000Z',
     );
   });
 
-  it.each(['false', '1', 'yes', ''])('treats %j as off', (value) => {
-    process.env[FLAG] = value;
-    expect(immediatePayoutReleaseEnabled()).toBe(false);
+  it('ignores the retired immediate-release flag even if it is still set', () => {
+    process.env[RETIRED_FLAG] = 'true';
+    expect(payoutReleaseAt(approvedAt).toISOString()).toBe(
+      '2026-12-06T10:00:00.000Z',
+    );
   });
 });

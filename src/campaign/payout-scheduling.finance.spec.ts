@@ -23,6 +23,7 @@ import {
   describeWithDb,
   resetDatabase,
   walletBalance,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { CampaignAccessService } from './access.service';
 import { DeliverablesService } from './deliverables.service';
@@ -221,28 +222,27 @@ describeWithDb('Approval schedules the payout release (real database)', () => {
       subject: 'Wrong product shown',
       description: 'The content shows the wrong product variant.',
     });
-    const result = await payouts.processAutomaticReleases(
-      new Date(Date.now() + HOLD_MS + 60_000),
-    );
 
     expect((await obligation()).status).toBe('DISPUTED');
-    expect(result.queued).toBe(0);
     expect(transfer).not.toHaveBeenCalled();
   });
 
-  it('the release job pays once after the hold, using the original reservation', async () => {
+  it('the creator withdraws once after the hold, using the original reservation', async () => {
     const { owner, brand, rows } = await campaignWithSubmittedWork(1);
     await deliverables.approve(owner.id, rows[0].id);
+    const obligationId = (await obligation()).id;
 
-    // Before the hold expires nothing is sent.
-    await payouts.processAutomaticReleases(new Date());
+    // Before the hold expires a withdrawal is refused and nothing is sent.
+    await expect(
+      withdrawAsCreator(prisma, payouts, obligationId),
+    ).rejects.toMatchObject({ response: { code: 'PAYOUT_ON_HOLD' } });
     expect(transfer).not.toHaveBeenCalled();
 
     await prisma.paymentObligation.updateMany({
       data: { availableAt: new Date(Date.now() - 60_000) },
     });
-    await payouts.processAutomaticReleases();
-    await payouts.processAutomaticReleases();
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
     expect(transfer).toHaveBeenCalledTimes(1);
 
     const payout = (await ledgerRows()).find((row) => row.type === 'PAYOUT')!;
