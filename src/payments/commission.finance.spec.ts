@@ -19,6 +19,7 @@ import {
   describeWithDb,
   resetDatabase,
   walletBalance,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { CommissionService } from './commission.service';
 import { DisputesService } from './disputes.service';
@@ -150,7 +151,7 @@ describeWithDb('Platform commission (real database, mocked Paystack)', () => {
   }
 
   async function startPayout(obligationId: string, ownerId: string) {
-    await payouts.initiatePayout({ obligationId, actorUserId: ownerId });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [attempt] = await payoutRows(obligationId);
     return attempt;
   }

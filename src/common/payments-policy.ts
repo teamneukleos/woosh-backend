@@ -25,31 +25,12 @@ export function assertObligationTransition(from: ObligationStatus, to: Obligatio
   }
 }
 
-/** 72-hour dispute window after the last deliverable is completed. */
+/**
+ * 72-hour hold (and dispute window) after the final deliverable is approved. Earnings
+ * become withdrawable by the creator at this time; nothing is sent automatically.
+ */
 export function payoutReleaseAt(completedAt: Date) {
   return new Date(completedAt.getTime() + 72 * 60 * 60 * 1000);
-}
-
-/**
- * TEMPORARY (payout testing): when WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE is "true",
- * newly approved earnings are released immediately instead of after the 72-hour hold,
- * creators withdraw them themselves, and the automatic release job is paused.
- * Default OFF. Unset it (or set anything other than "true") to restore the 72-hour
- * policy exactly as before; payoutReleaseAt() itself is unchanged.
- */
-export function immediatePayoutReleaseEnabled() {
-  return (
-    process.env.WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE?.trim().toLowerCase() ===
-    'true'
-  );
-}
-
-/** Release time to store when earnings are approved: the 72-hour hold, unless the
- * temporary immediate-release flag is on. Only used for new approvals. */
-export function scheduledPayoutReleaseAt(approvedAt: Date) {
-  return immediatePayoutReleaseEnabled()
-    ? approvedAt
-    : payoutReleaseAt(approvedAt);
 }
 
 export function disputeWindowOpen(availableAt: Date | null, now = new Date()) {

@@ -17,6 +17,7 @@ import {
   createTestPrisma,
   describeWithDb,
   resetDatabase,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import {
   initiateTransfer,
@@ -121,10 +122,7 @@ describeWithDb(
     /** First attempt sent, then Paystack reports it failed via webhook. */
     async function confirmedFailure() {
       const ctx = await releasablePayment();
-      await payouts.initiatePayout({
-        obligationId: ctx.obligationId,
-        actorUserId: ctx.owner.id,
-      });
+      await withdrawAsCreator(prisma, payouts, ctx.obligationId);
       const [first] = await rows(ctx.obligationId);
       await payouts.completeFromWebhook({
         reference: first.providerReference!,
@@ -138,23 +136,22 @@ describeWithDb(
     }
 
     describe('confirmed failures are never retried automatically', () => {
-      it('webhook-confirmed failure: the release job sends nothing and opens no new reference', async () => {
+      it('webhook-confirmed failure: a creator retry sends nothing and opens no new reference', async () => {
         const { obligationId } = await confirmedFailure();
 
-        const result = await payouts.processAutomaticReleases(LATER());
-        await payouts.processAutomaticReleases(LATER());
+        await expect(
+          withdrawAsCreator(prisma, payouts, obligationId),
+        ).rejects.toThrow(/manual recovery/i);
 
         expect(transfer).toHaveBeenCalledTimes(1);
         expect(await rows(obligationId)).toHaveLength(1);
-        expect(result.manualRecovery).toBe(1);
-        expect(result.queued).toBe(0);
         expect(await status(obligationId)).toBe('FAILED');
       });
 
       it('failure confirmed by reconciliation: no automatic second reference either', async () => {
         const { owner, obligationId } = await releasablePayment();
         transfer.mockRejectedValueOnce(new TypeError('socket hang up'));
-        await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+        await withdrawAsCreator(prisma, payouts, obligationId);
         const [first] = await rows(obligationId);
         verify.mockResolvedValue(record(first.providerReference!, 'failed'));
         await prisma.paymentObligation.update({
@@ -164,10 +161,12 @@ describeWithDb(
 
         await payouts.reconcileProcessing();
         expect(await status(obligationId)).toBe('FAILED');
-        await expect(
-          payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-        ).rejects.toThrow(/manual recovery/i);
-        await payouts.processAutomaticReleases(LATER());
+        // Repeated creator retries are refused every time.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await expect(
+            withdrawAsCreator(prisma, payouts, obligationId),
+          ).rejects.toThrow(/manual recovery/i);
+        }
 
         expect(transfer).toHaveBeenCalledTimes(1);
         expect(await rows(obligationId)).toHaveLength(1);
@@ -180,7 +179,7 @@ describeWithDb(
         transfer.mockRejectedValueOnce(
           new TypeError('The operation was aborted due to timeout'),
         );
-        await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+        await withdrawAsCreator(prisma, payouts, obligationId);
         const [first] = await rows(obligationId);
         const age = () =>
           prisma.paymentObligation.update({
@@ -194,7 +193,7 @@ describeWithDb(
         verify.mockRejectedValue(new PaystackError('Transfer not found', 404));
         await age();
         await payouts.reconcileProcessing();
-        await payouts.processAutomaticReleases(LATER());
+        await withdrawAsCreator(prisma, payouts, obligationId);
 
         expect(await rows(obligationId)).toHaveLength(1);
         expect(new Set(sentReferences())).toEqual(
@@ -274,10 +273,10 @@ describeWithDb(
           ),
         );
         await Promise.allSettled([
-          payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-          payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-          payouts.processAutomaticReleases(LATER()),
-          payouts.initiatePayout({ obligationId, automated: true }),
+          withdrawAsCreator(prisma, payouts, obligationId),
+          withdrawAsCreator(prisma, payouts, obligationId),
+          withdrawAsCreator(prisma, payouts, obligationId),
+          withdrawAsCreator(prisma, payouts, obligationId),
         ]);
 
         const attempts = await rows(obligationId);
@@ -299,7 +298,7 @@ describeWithDb(
           adminUserId: admin.id,
           reason: 'Creator corrected their bank account',
         });
-        await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+        await withdrawAsCreator(prisma, payouts, obligationId);
         const second = (await rows(obligationId))[1];
         await payouts.completeFromWebhook({
           reference: second.providerReference!,
@@ -312,10 +311,12 @@ describeWithDb(
           record(reference, 'failed'),
         );
 
-        await expect(
-          payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-        ).rejects.toThrow(/manual recovery/i);
-        await payouts.processAutomaticReleases(LATER());
+        // Repeated creator retries are refused every time.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await expect(
+            withdrawAsCreator(prisma, payouts, obligationId),
+          ).rejects.toThrow(/manual recovery/i);
+        }
 
         expect(await rows(obligationId)).toHaveLength(2);
         expect(transfer).toHaveBeenCalledTimes(2);

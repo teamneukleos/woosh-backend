@@ -17,6 +17,7 @@ import {
   createTestPrisma,
   describeWithDb,
   resetDatabase,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import {
   initiateTransfer,
@@ -124,7 +125,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       };
     });
 
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
 
     expect(transfer).toHaveBeenCalledTimes(1);
     expect(await status(obligationId)).toBe('PROCESSING');
@@ -146,18 +147,13 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     const { owner, obligationId } = await releasablePayment();
     transfer.mockRejectedValue(new TypeError('fetch failed: socket hang up'));
 
-    const first = await payouts.initiatePayout({
-      obligationId,
-      actorUserId: owner.id,
-    });
+    const first = await withdrawAsCreator(prisma, payouts, obligationId);
     expect(first.status).toBe('processing');
     expect(await status(obligationId)).toBe('PROCESSING');
 
     // Brand clicks again, and the release job runs: neither may start another transfer.
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
-    await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
     expect(transfer).toHaveBeenCalledTimes(1);
 
     // Paystack did receive it. Reconciliation settles the same reference.
@@ -178,12 +174,10 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       verify.mockResolvedValue(transferRecord(input.reference, 'success'));
       throw new Error('process crashed');
     });
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     await ageProcessing(obligationId);
 
-    await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
+    await withdrawAsCreator(prisma, payouts, obligationId);
     await payouts.reconcileProcessing();
 
     expect(transfer).toHaveBeenCalledTimes(1);
@@ -198,7 +192,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     verify.mockRejectedValue(new PaystackError('Transfer not found', 404));
 
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow('Insufficient balance');
     expect(await status(obligationId)).toBe('FAILED');
 
@@ -207,8 +201,8 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
 
     const rows = await payoutRows(obligationId);
     expect(rows).toHaveLength(1);
@@ -224,7 +218,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     transfer.mockRejectedValue(
       new TypeError('The operation was aborted due to timeout'),
     );
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [row] = await payoutRows(obligationId);
 
     verify.mockResolvedValue(transferRecord(row.providerReference!, 'pending'));
@@ -232,10 +226,8 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     await payouts.reconcileProcessing();
     verify.mockRejectedValue(new TypeError('fetch failed'));
     await payouts.reconcileProcessing();
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
-    await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
 
     expect(await status(obligationId)).toBe('PROCESSING');
     expect(transfer).toHaveBeenCalledTimes(1);
@@ -249,7 +241,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [first] = await payoutRows(obligationId);
     await payouts.completeFromWebhook({
       reference: first.providerReference!,
@@ -264,7 +256,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       transferRecord(first.providerReference!, 'failed'),
     );
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow(/manual recovery/i);
 
     const rows = await payoutRows(obligationId);
@@ -281,7 +273,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [row] = await payoutRows(obligationId);
     await payouts.completeFromWebhook({
       reference: row.providerReference!,
@@ -291,10 +283,8 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     });
 
     verify.mockResolvedValue(transferRecord(row.providerReference!, 'success'));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
-    await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
     await ageProcessing(obligationId);
     await payouts.reconcileProcessing();
     await payouts.completeFromWebhook({
@@ -316,16 +306,14 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     );
     verify.mockRejectedValueOnce(new PaystackError('Transfer not found', 404));
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow();
     expect(await status(obligationId)).toBe('FAILED');
 
     // Later Paystack reports the first attempt as successful after all.
     const [row] = await payoutRows(obligationId);
     verify.mockResolvedValue(transferRecord(row.providerReference!, 'success'));
-    await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
+    await withdrawAsCreator(prisma, payouts, obligationId);
 
     expect(transfer).toHaveBeenCalledTimes(1);
     expect(await status(obligationId)).toBe('PAID');
@@ -338,13 +326,9 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     });
 
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow(/not reserved/i);
-    const result = await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
 
-    expect(result.queued).toBe(0);
     expect(transfer).not.toHaveBeenCalled();
     expect(await status(obligationId)).toBe('APPROVED');
   });
@@ -359,27 +343,23 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       data: { status: 'FAILED', failedAt: new Date() },
     });
 
-    const result = await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow(/not reserved/i);
 
-    expect(result.queued).toBe(0);
     expect(transfer).not.toHaveBeenCalled();
     expect(await status(obligationId)).toBe('FAILED');
   });
 
-  it('refuses to release before the 72-hour hold has passed', async () => {
+  it('refuses a withdrawal before the 72-hour hold has passed', async () => {
     const { owner, obligationId } = await releasablePayment();
     await prisma.paymentObligation.update({
       where: { id: obligationId },
       data: { availableAt: new Date(Date.now() + 60 * 60 * 1000) },
     });
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-    ).rejects.toThrow(/window/i);
+      withdrawAsCreator(prisma, payouts, obligationId),
+    ).rejects.toMatchObject({ response: { code: 'PAYOUT_ON_HOLD' } });
     expect(transfer).not.toHaveBeenCalled();
   });
 
@@ -402,13 +382,9 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     });
 
     await expect(
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ).rejects.toThrow(/dispute/i);
-    const result = await payouts.processAutomaticReleases(
-      new Date(Date.now() + 60 * 60 * 1000),
-    );
 
-    expect(result.queued).toBe(0);
     expect(transfer).not.toHaveBeenCalled();
     expect(await status(obligationId)).toBe('APPROVED');
   });
@@ -420,8 +396,8 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [row] = await payoutRows(obligationId);
     await payouts.completeFromWebhook({
       reference: row.providerReference!,
@@ -459,10 +435,10 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
     }));
 
     await Promise.allSettled([
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-      payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-      payouts.processAutomaticReleases(),
-      payouts.initiatePayout({ obligationId, automated: true }),
+      withdrawAsCreator(prisma, payouts, obligationId),
+      withdrawAsCreator(prisma, payouts, obligationId),
+      withdrawAsCreator(prisma, payouts, obligationId),
+      withdrawAsCreator(prisma, payouts, obligationId),
     ]);
 
     expect(transfer).toHaveBeenCalledTimes(1);
@@ -476,7 +452,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [row] = await payoutRows(obligationId);
 
     const results = await Promise.allSettled(
@@ -504,7 +480,7 @@ describeWithDb('PayoutService (real database, mocked Paystack)', () => {
       status: 'pending',
       reference: input.reference,
     }));
-    await payouts.initiatePayout({ obligationId, actorUserId: owner.id });
+    await withdrawAsCreator(prisma, payouts, obligationId);
     const [row] = await payoutRows(obligationId);
     const event = {
       reference: row.providerReference!,

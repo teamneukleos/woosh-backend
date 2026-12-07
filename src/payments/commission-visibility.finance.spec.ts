@@ -19,6 +19,7 @@ import {
   describeWithDb,
   resetDatabase,
   walletBalance,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { CommissionService } from './commission.service';
 import { DocumentsService } from './documents.service';
@@ -128,10 +129,7 @@ describeWithDb(
           verifiedAt: new Date(),
         },
       });
-      await payouts.initiatePayout({
-        obligationId: obligation.id,
-        actorUserId: owner.id,
-      });
+      await withdrawAsCreator(prisma, payouts, obligation.id);
       const attempt = await prisma.ledgerTransaction.findFirstOrThrow({
         where: { obligationId: obligation.id, type: 'PAYOUT' },
       });

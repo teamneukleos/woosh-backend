@@ -43,14 +43,13 @@ export class JobsController {
     return this.notifications.sendWeeklyDigests();
   }
 
-  @Post('payment-releases')
+  @Post('payout-reconciliation')
   @ApiOperation({
-    summary: 'Release due payouts and reconcile stale PROCESSING transfers',
-    description: 'Same work as POST /admin/payouts/process-due, for the scheduler.',
+    summary: 'Reconcile creator withdrawals still with Paystack',
+    description:
+      'Optional safety net for lost webhooks: checks PROCESSING payouts older than 30 minutes by their own Paystack reference. Never starts a transfer; creators start withdrawals themselves.',
   })
-  async paymentReleases() {
-    const released = await this.payouts.processAutomaticReleases();
-    const reconciled = await this.payouts.reconcileProcessing();
-    return { release: released, reconcile: reconciled };
+  payoutReconciliation() {
+    return this.payouts.reconcileProcessing();
   }
 }

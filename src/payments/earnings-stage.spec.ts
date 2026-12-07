@@ -10,7 +10,8 @@ describe('earningsStage', () => {
     // Some deliverables approved, others outstanding: still reserved, not yet earned.
     ['APPROVED', null, 'reserved'],
     ['APPROVED', future, 'pending'],
-    ['APPROVED', past, 'processing'],
+    // Hold over and nothing sent yet: the creator withdraws it.
+    ['APPROVED', past, 'ready'],
     ['PROCESSING', past, 'processing'],
     ['PAID', past, 'paid'],
     ['FAILED', past, 'attention'],
@@ -34,37 +35,25 @@ describe('earningsStage', () => {
   });
 });
 
-describe('earningsStage with temporary immediate withdrawals', () => {
-  const FLAG = 'WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE';
-  const original = process.env[FLAG];
+describe('earningsStage after the temporary flag was retired', () => {
+  const RETIRED_FLAG = 'WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE';
+  const original = process.env[RETIRED_FLAG];
   afterEach(() => {
-    if (original === undefined) delete process.env[FLAG];
-    else process.env[FLAG] = original;
+    if (original === undefined) delete process.env[RETIRED_FLAG];
+    else process.env[RETIRED_FLAG] = original;
   });
 
-  it('shows released, untransferred earnings as ready (not processing) when on', () => {
-    process.env[FLAG] = 'true';
-    expect(earningsStage({ status: 'APPROVED', availableAt: past }, now)).toBe(
-      'ready',
-    );
-    expect(
-      earningsStage({ status: 'APPROVED', availableAt: future }, now),
-    ).toBe('pending');
-    expect(
-      earningsStage({ status: 'PROCESSING', availableAt: past }, now),
-    ).toBe('processing');
-    expect(earningsStage({ status: 'PAID', availableAt: past }, now)).toBe(
-      'paid',
-    );
-    expect(earningsStage({ status: 'FAILED', availableAt: past }, now)).toBe(
-      'attention',
-    );
-  });
-
-  it('keeps the original processing stage when off', () => {
-    delete process.env[FLAG];
-    expect(earningsStage({ status: 'APPROVED', availableAt: past }, now)).toBe(
-      'processing',
-    );
-  });
+  it.each([undefined, 'true', 'false'])(
+    'ignores the flag (%s): released earnings are ready, held earnings pending',
+    (value) => {
+      if (value === undefined) delete process.env[RETIRED_FLAG];
+      else process.env[RETIRED_FLAG] = value;
+      expect(
+        earningsStage({ status: 'APPROVED', availableAt: past }, now),
+      ).toBe('ready');
+      expect(
+        earningsStage({ status: 'APPROVED', availableAt: future }, now),
+      ).toBe('pending');
+    },
+  );
 });

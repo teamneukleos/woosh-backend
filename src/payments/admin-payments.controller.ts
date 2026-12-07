@@ -70,16 +70,15 @@ export class AdminPaymentsController {
     return this.commission.revenue(user.id, query);
   }
 
-  @Post('payouts/process-due')
+  @Post('payouts/reconcile')
   @ApiOperation({
-    summary: 'Process obligations whose 72-hour window has closed',
-    description: 'Platform admin. Queues Paystack transfers or marks PAID in test mode. Also reconciles stale PROCESSING rows.',
+    summary: 'Reconcile creator withdrawals still with Paystack',
+    description:
+      'Platform admin. Checks PROCESSING payouts older than 30 minutes with Paystack by their own reference and settles confirmed outcomes. Never starts a transfer: only creators start withdrawals.',
   })
-  async processDue(@CurrentUser() user: { id: string }) {
+  async reconcile(@CurrentUser() user: { id: string }) {
     await this.workspace.requirePlatformAdmin(user.id);
-    const released = await this.payouts.processAutomaticReleases();
-    const reconciled = await this.payouts.reconcileProcessing();
-    return { ...released, ...reconciled };
+    return this.payouts.reconcileProcessing();
   }
 
   @Post('payouts/:id/open-window')
@@ -95,7 +94,7 @@ export class AdminPaymentsController {
   @ApiOperation({
     summary: 'Authorise one new transfer attempt after a Paystack-confirmed failure',
     description:
-      'Platform admin. Re-checks the failed reference with Paystack first. Sends nothing; the next payout run uses the authorisation exactly once with a new reference.',
+      'Platform admin. Re-checks the failed reference with Paystack first. Sends nothing; the creator’s next withdrawal uses the authorisation exactly once with a new reference.',
   })
   authorizeRecovery(
     @CurrentUser() user: { id: string },

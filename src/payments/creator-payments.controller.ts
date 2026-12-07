@@ -69,9 +69,9 @@ export class CreatorPaymentsController {
 
   @Post('earnings/:id/withdraw')
   @ApiOperation({
-    summary: 'Withdraw released earnings (temporary testing mode)',
+    summary: 'Withdraw earnings after the 72-hour hold',
     description:
-      'Only while WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE is on, and only for the creator’s own payment. Runs the normal payout: approved and released, no open dispute, reserved funds, verified payout account, one transfer per reference. Paid only after Paystack confirms.',
+      'The only way a creator payout starts. Own payment only; APPROVED (or a retryable FAILED) and the 72-hour hold over (400 PAYOUT_ON_HOLD with availableAt and remainingSeconds otherwise); no open dispute; reserved funds; verified payout account. One Paystack transfer per reference; repeated or concurrent requests never send twice. Paid only after Paystack confirms.',
   })
   withdraw(
     @CurrentCreatorId() creatorProfileId: string,

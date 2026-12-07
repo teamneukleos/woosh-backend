@@ -89,24 +89,4 @@ export class BrandPaymentsController {
   get(@CurrentUser() user: { id: string }, @Param('id') id: string) {
     return this.payouts.getForActor(id, user.id);
   }
-
-  @Post(':id/release')
-  @RequirePermission('payments.approve')
-  @ApiOperation({
-    summary: 'Release a creator payout after the 72-hour window',
-    description:
-      'Refused while WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE is on (creators withdraw themselves). Requires APPROVED or FAILED, availableAt in the past, no open dispute, and a verified payout account. Without Paystack this marks PAID in test mode. With Paystack it starts a transfer and waits for the webhook.',
-  })
-  async release(
-    @CurrentUser() user: { id: string },
-    @Param('id') id: string,
-    @Query('brandId') brandId?: string,
-    @Headers('x-brand-id') headerBrandId?: string,
-  ) {
-    const selected = headerBrandId || brandId;
-    if (selected) {
-      await this.workspace.requireBrandPermission(user.id, selected, 'payments.approve');
-    }
-    return this.payouts.initiatePayout({ obligationId: id, actorUserId: user.id });
-  }
 }

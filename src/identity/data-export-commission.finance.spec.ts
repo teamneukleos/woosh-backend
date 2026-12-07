@@ -23,6 +23,7 @@ import {
   createTestPrisma,
   describeWithDb,
   resetDatabase,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { testNotifications } from '../test-support/notifications';
 import { DataExportService } from './data-export.service';
@@ -98,10 +99,7 @@ describeWithDb('Data export never gives creators the commission', () => {
         verifiedAt: new Date(),
       },
     });
-    await payouts.initiatePayout({
-      obligationId: obligation.id,
-      actorUserId: owner.id,
-    });
+    await withdrawAsCreator(prisma, payouts, obligation.id);
     const attempt = await prisma.ledgerTransaction.findFirstOrThrow({
       where: { type: 'PAYOUT' },
     });

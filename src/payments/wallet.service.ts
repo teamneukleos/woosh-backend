@@ -16,7 +16,7 @@ import {
 } from '../common/fees';
 import {
   assertProductionPaymentConfiguration,
-  scheduledPayoutReleaseAt,
+  payoutReleaseAt,
 } from '../common/payments-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import { applicableCommissionBps } from './commission.service';
@@ -720,7 +720,7 @@ export class WalletService {
       where: { campaignParticipantId },
     });
     if (!obligation) return null;
-    const availableAt = scheduledPayoutReleaseAt(approvedAt);
+    const availableAt = payoutReleaseAt(approvedAt);
     const scheduled = await tx.paymentObligation.updateMany({
       where: { id: obligation.id, status: 'APPROVED', availableAt: null },
       data: { availableAt },
@@ -748,11 +748,11 @@ export class WalletService {
     await this.notifications.create({
       userId: obligation.participant.creator.userId,
       type: 'payment.release.scheduled',
-      title: 'Payout release scheduled',
+      title: 'Earnings approved',
       body:
         availableAt <= new Date()
           ? 'Your earnings are ready to withdraw from Earnings.'
-          : `Your payout will be released after ${formatUtc(availableAt)} unless a dispute is opened.`,
+          : `You can withdraw these earnings from Earnings after ${formatUtc(availableAt)}, unless a dispute is opened.`,
       href: '/app/earnings',
       dedupeKey: `payment-release:${obligation.id}`,
     });
@@ -768,7 +768,7 @@ export class WalletService {
     });
     if (!obligation || obligation.status !== 'APPROVED') return obligation;
     if (obligation.availableAt) return obligation;
-    const availableAt = scheduledPayoutReleaseAt(completedAt);
+    const availableAt = payoutReleaseAt(completedAt);
     const scheduled = await this.prisma.paymentObligation.updateMany({
       where: { id: obligation.id, status: 'APPROVED', availableAt: null },
       data: { availableAt },

@@ -10,7 +10,6 @@ import { asNumber, obligationBrandTotal } from '../common/fees';
 import {
   assertProductionPaymentConfiguration,
   canTransitionObligation,
-  immediatePayoutReleaseEnabled,
   providerMoneyMatches,
 } from '../common/payments-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
@@ -82,9 +81,9 @@ function isAuthorizedRecovery(
 }
 
 /**
- * TEMPORARY (WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE): whether the creator's Withdraw action
- * should be offered. Mirrors initiatePayout's own checks (it re-checks everything, plus
- * reserved funds, when the creator actually withdraws). Always false with the flag off.
+ * Whether the creator's Withdraw (or Retry withdrawal) action should be offered. Mirrors
+ * initiatePayout's own checks; initiatePayout re-checks everything, plus reserved funds,
+ * when the creator actually withdraws.
  */
 function creatorCanWithdraw(
   obligation: {
@@ -101,7 +100,6 @@ function creatorCanWithdraw(
   account: { verifiedAt: Date | null; recipientCode: string | null } | null,
   now = new Date(),
 ) {
-  if (!immediatePayoutReleaseEnabled()) return false;
   if (!account?.verifiedAt || !account.recipientCode) return false;
   if (!obligation.availableAt || obligation.availableAt > now) return false;
   if (
@@ -119,6 +117,52 @@ function creatorCanWithdraw(
     .filter((row) => row.type === 'PAYOUT')
     .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
   return !needsManualRecovery(latest);
+}
+
+/** PROCESSING payouts older than this are checked with Paystack by reference. */
+const RECONCILE_AFTER_MS = 30 * 60 * 1000;
+function staleBefore(now: Date) {
+  return new Date(now.getTime() - RECONCILE_AFTER_MS);
+}
+
+function formatLagos(value: Date) {
+  return new Intl.DateTimeFormat('en-NG', {
+    timeZone: 'Africa/Lagos',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(value);
+}
+
+/** Remaining hold, rounded up so it never understates the wait. */
+function remainingText(ms: number) {
+  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  const totalMinutes = Math.max(1, Math.ceil(ms / 60_000));
+  if (totalMinutes < 60) return plural(totalMinutes, 'minute');
+  if (totalMinutes < 24 * 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes
+      ? `${plural(hours, 'hour')} ${plural(minutes, 'minute')}`
+      : plural(hours, 'hour');
+  }
+  const totalHours = Math.ceil(totalMinutes / 60);
+  const days = Math.floor(totalHours / 24);
+  const hours = totalHours % 24;
+  return hours ? `${plural(days, 'day')} ${plural(hours, 'hour')}` : plural(days, 'day');
+}
+
+/** Refusal for a withdrawal inside the 72-hour hold: says exactly when it opens. */
+export function payoutOnHold(availableAt: Date, now = new Date()) {
+  const remainingMs = availableAt.getTime() - now.getTime();
+  return new BadRequestException({
+    code: 'PAYOUT_ON_HOLD',
+    message: `These earnings are still in the 72-hour hold. You can withdraw them from ${formatLagos(availableAt)} (Lagos time), in ${remainingText(remainingMs)}.`,
+    availableAt: availableAt.toISOString(),
+    remainingSeconds: Math.ceil(remainingMs / 1000),
+  });
 }
 
 function manualRecoveryRequired() {
@@ -248,7 +292,9 @@ export class PayoutService {
   }
 
   /**
-   * Sends (or safely resumes) the creator payout for one obligation.
+   * The creator's withdrawal: sends (or safely resumes) the payout for one of their own
+   * obligations. This is the only way a creator transfer is started; nothing schedules
+   * or sends payouts automatically, and brands cannot release them.
    *
    * Safety rules, so a payout can never be sent twice:
    *  - The attempt and its fixed Paystack reference are written in the same transaction that
@@ -262,14 +308,9 @@ export class PayoutService {
    */
   async initiatePayout(input: {
     obligationId: string;
-    actorUserId?: string;
-    automated?: boolean;
-    /**
-     * TEMPORARY (WOOSH_TEMP_IMMEDIATE_PAYOUT_RELEASE): the creator withdrawing their own
-     * earnings. Only allowed while the flag is on, and only for their own payment.
-     * Every other check below still applies.
-     */
-    creatorProfileId?: string;
+    /** The authenticated creator. Only the creator who owns the payment can withdraw it. */
+    creatorProfileId: string;
+    now?: Date;
   }): Promise<{ mode: 'paystack' | 'test'; status: PayoutOutcome; reference?: string }> {
     requirePaymentConfig();
     const obligation = await this.prisma.paymentObligation.findUnique({
@@ -284,28 +325,26 @@ export class PayoutService {
       },
     });
     if (!obligation) throw new NotFoundException('Payment not found.');
-    const brandId = obligation.participant.campaign.brandId;
-    if (input.creatorProfileId) {
-      if (!immediatePayoutReleaseEnabled()) {
-        throw new ForbiddenException('Creator withdrawals are not enabled.');
-      }
-      if (obligation.participant.creatorProfileId !== input.creatorProfileId) {
-        throw new ForbiddenException(
-          'You can only withdraw your own earnings.',
-        );
-      }
-    } else if (!input.automated) {
-      if (immediatePayoutReleaseEnabled()) {
-        // Testing mode: creators start their own transfers. Brand/admin releases would
-        // pay out on the creator's behalf, so they are refused until the flag is off.
-        throw new BadRequestException(
-          'Creators withdraw their own earnings while immediate-withdrawal testing is on.',
-        );
-      }
-      if (!input.actorUserId) throw new ForbiddenException('Finance access required.');
-      await this.workspace.requireBrandPermission(input.actorUserId, brandId, 'payments.approve');
+    if (
+      !input.creatorProfileId ||
+      obligation.participant.creatorProfileId !== input.creatorProfileId
+    ) {
+      throw new ForbiddenException('You can only withdraw your own earnings.');
     }
+    const actorUserId = obligation.participant.creator.userId;
+    const now = input.now ?? new Date();
     if (obligation.status === 'PROCESSING') {
+      // A withdrawal is already with Paystack. Never start another; if it has been waiting
+      // a while, ask Paystack for this exact reference so the outcome can settle.
+      if (obligation.processingAt && obligation.processingAt < staleBefore(now)) {
+        await this.reconcileOne(obligation.id, now);
+        const settled = await this.prisma.paymentObligation.findUniqueOrThrow({
+          where: { id: obligation.id },
+          select: { status: true },
+        });
+        if (settled.status === 'PAID') return { mode: 'paystack', status: 'paid' };
+        if (settled.status === 'FAILED') return { mode: 'paystack', status: 'failed' };
+      }
       const active = await this.latestAttempt(obligation.id, 'PENDING');
       return { mode: 'paystack', status: 'processing', reference: active?.providerReference ?? undefined };
     }
@@ -315,9 +354,15 @@ export class PayoutService {
     if (!['APPROVED', 'FAILED'].includes(obligation.status)) {
       throw new BadRequestException(`Cannot payout from status ${obligation.status}.`);
     }
-    if (!obligation.availableAt || obligation.availableAt > new Date()) {
-      throw new BadRequestException('The payout release window is still open.');
+    if (!obligation.availableAt) {
+      throw new BadRequestException({
+        code: 'PAYOUT_ON_HOLD',
+        message:
+          'These earnings are not available yet. The 72-hour hold starts when your final deliverable is approved.',
+        availableAt: null,
+      });
     }
+    if (obligation.availableAt > now) throw payoutOnHold(obligation.availableAt, now);
     const openDisputes = await this.prisma.dispute.count({
       where: { obligationId: obligation.id, status: { in: ['OPEN', 'UNDER_REVIEW'] } },
     });
@@ -435,7 +480,7 @@ export class PayoutService {
           idempotencyKey: reference,
           metadata: {
             attempt: previous + 1,
-            automated: Boolean(input.automated),
+            initiatedBy: 'creator',
             ...(recovery ? { recoveryOf: recovery.id } : {}),
           },
         },
@@ -451,7 +496,7 @@ export class PayoutService {
       return this.markPaidLocal({
         obligationId: obligation.id,
         attemptId: attempt.id,
-        actorUserId: input.actorUserId,
+        actorUserId,
         reference,
       });
     }
@@ -479,7 +524,7 @@ export class PayoutService {
       if (!isDefinitiveRejection(error)) {
         // We cannot tell whether Paystack created the transfer. Leave it PROCESSING;
         // reconcileProcessing verifies this exact reference before anything else happens.
-        await this.auditPayout(input.actorUserId, obligation.id, 'payment.payout.ambiguous', {
+        await this.auditPayout(actorUserId, obligation.id, 'payment.payout.ambiguous', {
           reference,
           error: describeError(error),
         });
@@ -507,7 +552,7 @@ export class PayoutService {
       return { mode: 'paystack', status: 'processing', reference };
     }
 
-    await this.auditPayout(input.actorUserId, obligation.id, 'payment.payout.initiated', { reference });
+    await this.auditPayout(actorUserId, obligation.id, 'payment.payout.initiated', { reference });
     await this.notifyParties(obligation.id, {
       type: 'payment.payout.initiated',
       title: 'Payout processing',
@@ -744,63 +789,6 @@ export class PayoutService {
     }
   }
 
-  async processAutomaticReleases(now = new Date()) {
-    // TEMPORARY: while immediate-withdrawal testing is on, creators start their own
-    // transfers, so the scheduled/admin release run sends nothing. Reconciliation of
-    // in-flight transfers (reconcileProcessing) is separate and keeps running.
-    if (immediatePayoutReleaseEnabled()) {
-      return {
-        queued: 0,
-        missingAccount: 0,
-        failed: 0,
-        manualRecovery: 0,
-        paused: true as const,
-      };
-    }
-    const eligible = await this.prisma.paymentObligation.findMany({
-      where: {
-        status: { in: ['APPROVED', 'FAILED'] },
-        availableAt: { lte: now },
-        disputes: { none: { status: { in: ['OPEN', 'UNDER_REVIEW'] } } },
-      },
-      include: {
-        participant: { include: { creator: { include: { payoutAccount: true } } } },
-        transactions: {
-          where: { type: 'PAYOUT' },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
-      },
-      take: 100,
-    });
-    const results = { queued: 0, missingAccount: 0, failed: 0, manualRecovery: 0 };
-    for (const obligation of eligible) {
-      // Paystack confirmed the last transfer failed: wait for an admin recovery decision.
-      if (needsManualRecovery(obligation.transactions[0])) {
-        results.manualRecovery += 1;
-        continue;
-      }
-      if (!obligation.participant.creator.payoutAccount?.verifiedAt) {
-        results.missingAccount += 1;
-        await this.notifications.create({
-          userId: obligation.participant.creator.userId,
-          type: 'payment.account.required',
-          title: 'Add a verified payout account',
-          body: 'Your earnings are ready, but Woosh needs verified bank details to send them.',
-          href: '/app/earnings',
-          dedupeKey: `payment-account-required:${obligation.id}`,
-        });
-        continue;
-      }
-      try {
-        await this.initiatePayout({ obligationId: obligation.id, automated: true });
-        results.queued += 1;
-      } catch {
-        results.failed += 1;
-      }
-    }
-    return results;
-  }
 
   /**
    * Settles PROCESSING payouts that have had time to land. Uses each attempt's own reference;
@@ -809,60 +797,70 @@ export class PayoutService {
   async reconcileProcessing(now = new Date()) {
     if (!paystackConfigured()) return { checked: 0 };
     const stale = await this.prisma.paymentObligation.findMany({
-      where: {
-        status: 'PROCESSING',
-        processingAt: { lt: new Date(now.getTime() - 30 * 60 * 1000) },
-      },
+      where: { status: 'PROCESSING', processingAt: { lt: staleBefore(now) } },
+      select: { id: true },
+      take: 100,
+    });
+    for (const obligation of stale) await this.reconcileOne(obligation.id, now);
+    return { checked: stale.length };
+  }
+
+  /**
+   * Settles one PROCESSING payout by asking Paystack about each of its own references.
+   * Never sends anything. Used by reconcileProcessing and when the creator checks on a
+   * withdrawal that has been with Paystack for a while.
+   */
+  private async reconcileOne(obligationId: string, now: Date) {
+    if (!paystackConfigured()) return;
+    const obligation = await this.prisma.paymentObligation.findUnique({
+      where: { id: obligationId },
       include: {
         transactions: {
           where: { type: 'PAYOUT', status: 'PENDING' },
           orderBy: { createdAt: 'desc' },
         },
       },
-      take: 100,
     });
-    for (const obligation of stale) {
-      const attempts = obligation.transactions.filter((row) => row.providerReference);
-      if (!attempts.length) {
-        // Claimed but no attempt was ever written (same transaction), so nothing reached Paystack.
-        await this.prisma.paymentObligation.updateMany({
-          where: { id: obligation.id, status: 'PROCESSING' },
-          data: {
-            status: 'FAILED',
-            failedAt: now,
-            failureReason: 'Payout claim expired before provider submission',
-          },
-        });
-        continue;
-      }
-      for (const attempt of attempts) {
-        const reference = attempt.providerReference!;
-        const probe = await this.probeTransfer(reference);
-        if (probe.state === 'absent') {
-          await this.prisma.$transaction(async (tx) => {
-            await tx.ledgerTransaction.updateMany({
-              where: { id: attempt.id, status: 'PENDING' },
-              data: {
-                status: 'FAILED',
-                failureReason: 'Paystack has no record of this transfer',
-                completedAt: now,
-              },
-            });
-            await tx.paymentObligation.updateMany({
-              where: { id: obligation.id, status: 'PROCESSING' },
-              data: {
-                status: 'FAILED',
-                failedAt: now,
-                failureReason: 'Paystack has no record of this transfer',
-              },
-            });
+    if (!obligation || obligation.status !== 'PROCESSING') return;
+    const attempts = obligation.transactions.filter((row) => row.providerReference);
+    if (!attempts.length) {
+      // Claimed but no attempt was ever written (same transaction), so nothing reached Paystack.
+      await this.prisma.paymentObligation.updateMany({
+        where: { id: obligation.id, status: 'PROCESSING' },
+        data: {
+          status: 'FAILED',
+          failedAt: now,
+          failureReason: 'Payout claim expired before provider submission',
+        },
+      });
+      return;
+    }
+    for (const attempt of attempts) {
+      const reference = attempt.providerReference!;
+      const probe = await this.probeTransfer(reference);
+      if (probe.state === 'absent') {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.ledgerTransaction.updateMany({
+            where: { id: attempt.id, status: 'PENDING' },
+            data: {
+              status: 'FAILED',
+              failureReason: 'Paystack has no record of this transfer',
+              completedAt: now,
+            },
           });
-        } else if (probe.state !== 'pending' && probe.state !== 'unknown') {
-          await this.settleAttempt(reference, probe);
-        }
+          await tx.paymentObligation.updateMany({
+            where: { id: obligation.id, status: 'PROCESSING' },
+            data: {
+              status: 'FAILED',
+              failedAt: now,
+              failureReason: 'Paystack has no record of this transfer',
+            },
+          });
+        });
+      } else if (probe.state !== 'pending' && probe.state !== 'unknown') {
+        await this.settleAttempt(reference, probe);
       }
     }
-    return { checked: stale.length };
   }
 
   private async latestAttempt(obligationId: string, status: 'PENDING') {

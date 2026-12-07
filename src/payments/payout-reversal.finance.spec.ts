@@ -18,6 +18,7 @@ import {
   describeWithDb,
   resetDatabase,
   walletBalance,
+  withdrawAsCreator,
 } from '../test-support/finance-db';
 import { DisputesService } from './disputes.service';
 import { initiateTransfer, verifyTransfer } from './paystack.client';
@@ -91,10 +92,7 @@ describeWithDb(
           availableAt: new Date(Date.now() - 60_000),
         },
       });
-      await payouts.initiatePayout({
-        obligationId: obligation.id,
-        actorUserId: owner.id,
-      });
+      await withdrawAsCreator(prisma, payouts, obligation.id);
       const [attempt] = await prisma.ledgerTransaction.findMany({
         where: { obligationId: obligation.id, type: 'PAYOUT' },
       });
@@ -197,17 +195,14 @@ describeWithDb(
       ).toBe(0);
     });
 
-    it('is never resent automatically, by the release job or a manual trigger', async () => {
+    it('is never resent, however often the creator retries', async () => {
       const { owner, obligationId, reference } = await paidPayment();
       await reverse(reference);
 
-      const result = await payouts.processAutomaticReleases(LATER());
       await expect(
-        payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
+        withdrawAsCreator(prisma, payouts, obligationId),
       ).rejects.toThrow(/manual recovery/i);
 
-      expect(result.manualRecovery).toBe(1);
-      expect(result.queued).toBe(0);
       expect(transfer).toHaveBeenCalledTimes(1);
       expect(await payoutRows(obligationId)).toHaveLength(1);
     });
@@ -238,9 +233,9 @@ describeWithDb(
         reason: 'Creator replaced the closed bank account',
       });
       await Promise.allSettled([
-        payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-        payouts.initiatePayout({ obligationId, actorUserId: owner.id }),
-        payouts.processAutomaticReleases(LATER()),
+        withdrawAsCreator(prisma, payouts, obligationId),
+        withdrawAsCreator(prisma, payouts, obligationId),
+        withdrawAsCreator(prisma, payouts, obligationId),
       ]);
 
       const rows = await payoutRows(obligationId);

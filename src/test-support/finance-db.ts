@@ -6,6 +6,7 @@
 //   DATABASE_URL=$TEST_DATABASE_URL npx prisma migrate deploy
 //   TEST_DATABASE_URL=postgresql://localhost:5432/woosh_finance_test?schema=public npm run test:finance
 
+import type { PayoutService } from '../payments/payout.service';
 import { PrismaService } from '../prisma/prisma.service';
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
@@ -128,4 +129,25 @@ export async function walletBalance(prisma: PrismaService, brandId: string) {
     where: { brandId },
   });
   return Number(wallet.balance);
+}
+
+/**
+ * The creator who owns the payment withdraws it: the only way a payout starts.
+ * Looks up the owning creator so tests exercise the real authorisation path.
+ */
+export async function withdrawAsCreator(
+  prisma: PrismaService,
+  payouts: Pick<PayoutService, 'initiatePayout'>,
+  obligationId: string,
+  now?: Date,
+) {
+  const obligation = await prisma.paymentObligation.findUniqueOrThrow({
+    where: { id: obligationId },
+    select: { participant: { select: { creatorProfileId: true } } },
+  });
+  return payouts.initiatePayout({
+    obligationId,
+    creatorProfileId: obligation.participant.creatorProfileId,
+    ...(now ? { now } : {}),
+  });
 }
