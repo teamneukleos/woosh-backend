@@ -263,6 +263,17 @@ export class IdentityService {
     const stored = await this.prisma.emailVerificationToken.findUnique({
       where: { tokenHash },
     });
+    if (stored?.usedAt) {
+      // Mail scanners often open links before the user does. A link that was
+      // already used for an account that is verified is still a success.
+      const user = await this.prisma.user.findUnique({
+        where: { id: stored.userId },
+        select: { emailVerified: true },
+      });
+      if (user?.emailVerified) {
+        return { ok: true, message: 'Email verified. You can now sign in.' };
+      }
+    }
     if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
       throw new UnauthorizedException('That verification link is invalid or expired.');
     }
