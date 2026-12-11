@@ -24,6 +24,7 @@
     "prisma:studio": "prisma studio",
     "prisma:seed": "tsx scripts/seed-demo.ts",
     "graph:enrich": "tsx scripts/enrich-instagram-graph.ts",
+    "prospects:migrate-from-staging": "tsx scripts/migrate-prospects-staging-to-prod.ts",
     "graph:retry-token-failures": "tsx scripts/retry-graph-token-failures.ts",
     "postinstall": "prisma generate"
   },
