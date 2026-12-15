@@ -233,10 +233,68 @@ describe('CreatorMediaService', () => {
 
     const result = await service.run();
 
-    expect(result.graphErrors).toBe(1);
+    expect(result).toMatchObject({
+      graphErrors: 1,
+      notFound: 1,
+      graphErrorCodes: { '110/-': 1 },
+    });
     expect(
       prisma.creatorProspect.update.mock.calls[0][0].data.avatarUrl,
     ).toBeNull();
+  });
+
+  it('treats "Cannot find User" (subcode 2207013) as gone', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      { id: 'c1', handle: 'gone', avatarUrl: null, graphPayload: {} },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(400, {
+        error: {
+          code: 100,
+          error_subcode: 2207013,
+          message: 'The user with username: gone cannot be found.',
+        },
+      }),
+    );
+
+    const result = await service.run();
+
+    expect(result).toMatchObject({
+      notFound: 1,
+      graphErrorCodes: { '100/2207013': 1 },
+    });
+  });
+
+  it('retries other Instagram errors in about a day, keeping the creator as is', async () => {
+    const now = new Date('2026-12-15T14:41:30Z');
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      {
+        id: 'c1',
+        handle: 'flaky',
+        avatarUrl: 'https://cdn.ig/old.jpg',
+        graphPayload: {},
+      },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(500, {
+        error: { code: 2, message: 'Service temporarily unavailable' },
+      }),
+    );
+
+    const result = await service.run(now);
+
+    expect(result).toMatchObject({
+      status: 'done',
+      graphErrors: 1,
+      notFound: 0,
+      graphErrorCodes: { '2/-': 1 },
+    });
+    const { data } = prisma.creatorProspect.update.mock.calls[0][0] as {
+      data: { graphFetchedAt: Date };
+    };
+    expect(data).not.toHaveProperty('avatarUrl');
+    // Due again once the 7-day refresh window passes: one day from now.
+    expect(now.getTime() - data.graphFetchedAt.getTime()).toBe(6 * 86_400_000);
   });
 
   it('works on several creators at once', async () => {

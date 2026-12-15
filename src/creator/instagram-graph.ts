@@ -67,7 +67,12 @@ export async function fetchDiscovery(input: {
   );
   const body = (await res.json()) as {
     business_discovery?: GraphDiscovery;
-    error?: { code?: number; message?: string; type?: string };
+    error?: {
+      code?: number;
+      error_subcode?: number;
+      message?: string;
+      type?: string;
+    };
   };
   return { status: res.status, body };
 }
