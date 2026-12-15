@@ -180,6 +180,11 @@ model CreatorProspect {
   averageComments  Int?
   averageViews     Int?
   metricSampleSize Int?
+  /// Creator Strength Score 0–100 (creator-strength job); null = not enough data.
+  strengthScore    Int?
+  /// Per-part breakdown behind strengthScore (src/creator/strength-score.ts).
+  strengthBreakdown Json?
+  strengthComputedAt DateTime?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 
@@ -190,6 +195,7 @@ model CreatorProspect {
 
   @@unique([channel, handle])
   @@index([status])
+  @@index([strengthScore])
 }
 
 enum BrandInterestStatus {

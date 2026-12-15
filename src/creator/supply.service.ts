@@ -12,6 +12,7 @@ import { MailService } from '../mail/mail.service';
 import { claimInviteMessage } from '../mail/templates';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import type { StrengthBreakdown } from './strength-score';
 import { PrismaService } from '../prisma/prisma.service';
 import type { CreateProspectDto } from './dto/create-prospect.dto';
 import type { DiscoveryQueryDto } from './dto/discovery-query.dto';
@@ -34,6 +35,8 @@ type DiscoveryItem = {
   engagementRate?: number | null;
   averageLikes?: number | null;
   averageViews?: number | null;
+  /** Creator Strength Score 0–100 (prospects only for now). */
+  strengthScore?: number | null;
   metricsVerified: boolean;
   verified: boolean;
   status?: string;
@@ -902,6 +905,7 @@ items.push(...claimedItems, ...prospectItems);
         engagementRate: true,
         averageLikes: true,
         averageViews: true,
+        strengthScore: true,
         status: true,
       },
       orderBy: [
@@ -926,6 +930,7 @@ items.push(...claimedItems, ...prospectItems);
       engagementRate: asNumber(prospect.engagementRate),
       averageLikes: nonNegativeInt(prospect.averageLikes),
       averageViews: nonNegativeInt(prospect.averageViews),
+      strengthScore: prospect.strengthScore,
       metricsVerified: false,
       verified: false,
       status: prospect.status,
@@ -1010,6 +1015,8 @@ items.push(...claimedItems, ...prospectItems);
     averageViews?: number | null;
     metricSampleSize?: number | null;
     graphPayload?: Prisma.JsonValue | null;
+    strengthScore?: number | null;
+    strengthBreakdown?: Prisma.JsonValue | null;
   }) {
     return {
       type: 'prospect' as const,
@@ -1032,11 +1039,28 @@ items.push(...claimedItems, ...prospectItems);
       averageViews: nonNegativeInt(prospect.averageViews),
       metricSampleSize: prospect.metricSampleSize ?? null,
       recentPosts: recentPostsFromPayload(prospect.graphPayload),
+      strength: presentStrength(
+        prospect.strengthScore,
+        prospect.strengthBreakdown,
+      ),
       metricsVerified: false,
       status: prospect.status,
       contactEmail: prospect.contactEmail,
     };
   }
+}
+
+/** The stored Strength breakdown, or null before the first creator-strength run. */
+function presentStrength(
+  score: number | null | undefined,
+  breakdown: Prisma.JsonValue | null | undefined,
+): (StrengthBreakdown & { score: number | null }) | null {
+  if (!breakdown || typeof breakdown !== 'object' || Array.isArray(breakdown)) {
+    return null;
+  }
+  const value = breakdown as unknown as StrengthBreakdown;
+  if (value.version !== 1) return null;
+  return { ...value, score: score ?? null };
 }
 
 function nonNegativeInt(value: number | null | undefined) {

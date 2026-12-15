@@ -313,3 +313,72 @@ export function scoreStrength<Id>(
     ]),
   );
 }
+
+/** What is stored in CreatorProspect.strengthBreakdown and sent to the app. */
+export type StrengthBreakdown =
+  | {
+      version: 1;
+      status: 'ok';
+      strongerThan: number;
+      qualifyingPosts: number;
+      followers: number;
+      tier: SizeTier;
+      typicalViews: number | null;
+      typicalLikes: number;
+      reach: StrengthPart & { basis: 'views' | 'engagements'; raw: number };
+      response: StrengthPart & { ratePct: number };
+      intent: StrengthPart & { basis: 'views' | 'likes'; raw: number };
+      reliability: StrengthPart & {
+        consistency: number;
+        postsPer90Days: number;
+      };
+    }
+  | {
+      version: 1;
+      status: 'not_enough_data';
+      reason: 'no_followers' | 'too_few_posts';
+      qualifyingPosts: number;
+    };
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+export function strengthBreakdown(
+  inputs: StrengthInputs,
+  score: StrengthScore | undefined,
+): StrengthBreakdown {
+  if (inputs.status !== 'ok' || !score) {
+    return {
+      version: 1,
+      status: 'not_enough_data',
+      reason: inputs.status === 'ok' ? 'too_few_posts' : inputs.reason,
+      qualifyingPosts: inputs.qualifyingPosts,
+    };
+  }
+  return {
+    version: 1,
+    status: 'ok',
+    strongerThan: score.strongerThan,
+    qualifyingPosts: inputs.qualifyingPosts,
+    followers: inputs.followers,
+    tier: inputs.tier,
+    typicalViews:
+      inputs.typicalViews == null ? null : Math.round(inputs.typicalViews),
+    typicalLikes: Math.round(inputs.typicalLikes),
+    reach: {
+      ...score.reach,
+      basis: inputs.reach.basis,
+      raw: Math.round(inputs.reach.raw),
+    },
+    response: { ...score.response, ratePct: round2(inputs.response.raw * 100) },
+    intent: {
+      ...score.intent,
+      basis: inputs.intent.basis,
+      raw: round2(inputs.intent.raw),
+    },
+    reliability: {
+      ...score.reliability,
+      consistency: round2(inputs.reliability.consistency),
+      postsPer90Days: Math.round(inputs.reliability.postsPer90Days),
+    },
+  };
+}
