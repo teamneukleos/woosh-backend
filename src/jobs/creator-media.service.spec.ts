@@ -188,6 +188,7 @@ describe('CreatorMediaService', () => {
   });
 
   it('stops the batch when Instagram rate-limits', async () => {
+    process.env.CREATOR_MEDIA_CONCURRENCY = '1';
     prisma.creatorProspect.findMany.mockResolvedValue([
       { id: 'c1', handle: 'a', avatarUrl: null, graphPayload: {} },
       { id: 'c2', handle: 'b', avatarUrl: null, graphPayload: {} },
@@ -236,5 +237,44 @@ describe('CreatorMediaService', () => {
     expect(
       prisma.creatorProspect.update.mock.calls[0][0].data.avatarUrl,
     ).toBeNull();
+  });
+
+  it('works on several creators at once', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue(
+      ['a', 'b', 'c', 'd'].map((h) => ({
+        id: h,
+        handle: h,
+        avatarUrl: null,
+        graphPayload: {},
+      })),
+    );
+    let inFlight = 0;
+    let peak = 0;
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (!url.startsWith('https://graph.facebook.com')) return base(url);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      return base(url);
+    });
+
+    const result = await service.run();
+
+    expect(result).toMatchObject({ status: 'done', refreshed: 4 });
+    expect(peak).toBe(3);
+  });
+
+  it('stops starting new creators once the time budget is spent', async () => {
+    process.env.CREATOR_MEDIA_BUDGET_MS = '-1';
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      { id: 'c1', handle: 'a', avatarUrl: null, graphPayload: {} },
+    ]);
+
+    const result = await service.run();
+
+    expect(result).toMatchObject({ status: 'time_budget', refreshed: 0 });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

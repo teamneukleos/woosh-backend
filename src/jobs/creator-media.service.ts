@@ -35,6 +35,14 @@ export type CreatorMediaResult = {
 
 export class GraphTokenExpiredError extends Error {}
 
+type Config = NonNullable<ReturnType<CreatorMediaService['config']>>;
+type DueProspect = {
+  id: string;
+  handle: string;
+  avatarUrl: string | null;
+  graphPayload: unknown;
+};
+
 /**
  * Keeps creator avatars and the three post previews on our own storage
  * (S3 + CloudFront at MEDIA_BASE_URL). Instagram's CDN links expire after
@@ -64,7 +72,8 @@ export class CreatorMediaService {
       version: process.env.META_GRAPH_VERSION?.trim() || 'v26.0',
       batch: Number(process.env.CREATOR_MEDIA_BATCH ?? '150'),
       refreshDays: Number(process.env.CREATOR_MEDIA_REFRESH_DAYS ?? '7'),
-      budgetMs: Number(process.env.CREATOR_MEDIA_BUDGET_MS ?? 7 * 60_000),
+      budgetMs: Number(process.env.CREATOR_MEDIA_BUDGET_MS ?? 90_000),
+      concurrency: Number(process.env.CREATOR_MEDIA_CONCURRENCY ?? '3'),
     };
   }
 
@@ -101,124 +110,152 @@ export class CreatorMediaService {
     });
     result.due = due.length;
 
-    for (const prospect of due) {
-      if (Date.now() - started > cfg.budgetMs) {
-        result.status = 'time_budget';
-        break;
-      }
-
-      const { status, body } = await fetchDiscovery({
-        igUserId: cfg.igUserId,
-        handle: prospect.handle,
-        token: cfg.token,
-        version: cfg.version,
-      });
-      if (isExpiredToken(body)) {
-        throw new GraphTokenExpiredError(
-          `creator-media: Instagram token rejected (${body.error?.message ?? 'expired'}). Renew META_IG_ACCESS_TOKEN in woosh-production/instagram-graph.`,
-        );
-      }
-      if (isRateLimited(status, body)) {
-        result.status = 'rate_limited';
-        break;
-      }
-
-      const discovery = body.business_discovery;
-      if (!discovery?.username) {
-        // Renamed, switched to a personal account, or deleted. Keep what we
-        // have, drop links that can no longer work, and try again next week.
-        result.graphErrors += 1;
-        await this.prisma.creatorProspect.update({
-          where: { id: prospect.id },
-          data: {
-            graphFetchedAt: now,
-            avatarUrl: this.isHosted(prospect.avatarUrl, cfg.baseUrl)
-              ? prospect.avatarUrl
-              : null,
-          },
-        });
-        continue;
-      }
-
-      const previous = (prospect.graphPayload ?? {}) as GraphDiscovery;
-      const keep = new Set<string>();
-
-      const avatarUrl = await this.hostAvatar(
-        cfg,
-        prospect.id,
-        discovery.profile_picture_url,
-        prospect.avatarUrl,
-        result,
-      );
-      if (avatarUrl) keep.add(avatarUrl);
-
-      const posts = discovery.media?.data ?? [];
-      const previousHosted = new Map(
-        (previous.media?.data ?? [])
-          .filter((p) => p.id && p[HOSTED_IMAGE_FIELD])
-          .map((p) => [p.id as string, p[HOSTED_IMAGE_FIELD] as string]),
-      );
-      await Promise.all(
-        posts.slice(0, HOSTED_POSTS).map(async (post) => {
-          const already = post.id ? previousHosted.get(post.id) : undefined;
-          if (already && this.isHosted(already, cfg.baseUrl)) {
-            post[HOSTED_IMAGE_FIELD] = already;
-            keep.add(already);
-            return;
+    // A few creators at a time, and stop starting new ones after the budget,
+    // so the request answers before the load balancer's 120 s idle timeout.
+    let next = 0;
+    let stop = false;
+    let fatal: Error | undefined;
+    const worker = async () => {
+      while (!stop) {
+        if (Date.now() - started > cfg.budgetMs) {
+          if (result.status === 'done') result.status = 'time_budget';
+          stop = true;
+          break;
+        }
+        const prospect = due[next++];
+        if (!prospect) break;
+        try {
+          if (
+            (await this.refreshOne(cfg, prospect, now, result)) ===
+            'rate_limited'
+          ) {
+            result.status = 'rate_limited';
+            stop = true;
           }
-          const source = post.thumbnail_url ?? post.media_url;
-          // A VIDEO's media_url is the video file itself; only use its thumbnail.
-          if (!source || (post.media_type === 'VIDEO' && !post.thumbnail_url)) {
-            return;
-          }
-          const url = await this.copy(
-            cfg,
-            `creators/instagram/${prospect.id}/posts/${safeKey(post.id ?? 'post')}`,
-            source,
-            result,
-          );
-          if (url) {
-            post[HOSTED_IMAGE_FIELD] = url;
-            keep.add(url);
-          }
-        }),
-      );
-
-      const metrics = metricsFromDiscovery(discovery);
-      await this.prisma.creatorProspect.update({
-        where: { id: prospect.id },
-        data: {
-          displayName: discovery.name || discovery.username || prospect.handle,
-          followerEstimate: discovery.followers_count ?? undefined,
-          avatarUrl: avatarUrl ?? null,
-          biography: discovery.biography ?? undefined,
-          website: discovery.website ?? undefined,
-          mediaCount: discovery.media_count ?? undefined,
-          engagementRate: metrics.engagementRate ?? undefined,
-          averageLikes: metrics.averageLikes ?? undefined,
-          averageComments: metrics.averageComments ?? undefined,
-          averageViews: metrics.averageViews ?? undefined,
-          metricSampleSize: metrics.sampleSize,
-          graphFetchedAt: now,
-          graphPayload: discovery,
-        },
-      });
-      result.refreshed += 1;
-
-      // Remove our copies that are no longer shown (old avatar, posts that
-      // dropped out of the latest three). Best effort.
-      const stale = [
-        prospect.avatarUrl,
-        ...(previous.media?.data ?? []).map((p) => p[HOSTED_IMAGE_FIELD]),
-      ].filter(
-        (u): u is string =>
-          !!u && this.isHosted(u, cfg.baseUrl) && !keep.has(u),
-      );
-      await Promise.all(stale.map((u) => this.remove(cfg, u)));
-    }
+        } catch (error) {
+          fatal ??= error instanceof Error ? error : new Error(String(error));
+          stop = true;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: cfg.concurrency }, worker));
+    if (fatal) throw fatal;
 
     this.logger.log(`creator-media ${JSON.stringify(result)}`);
     return result;
+  }
+
+  private async refreshOne(
+    cfg: Config,
+    prospect: DueProspect,
+    now: Date,
+    result: CreatorMediaResult,
+  ): Promise<'ok' | 'rate_limited'> {
+    const { status, body } = await fetchDiscovery({
+      igUserId: cfg.igUserId,
+      handle: prospect.handle,
+      token: cfg.token,
+      version: cfg.version,
+    });
+    if (isExpiredToken(body)) {
+      throw new GraphTokenExpiredError(
+        `creator-media: Instagram token rejected (${body.error?.message ?? 'expired'}). Renew META_IG_ACCESS_TOKEN in woosh-production/instagram-graph.`,
+      );
+    }
+    if (isRateLimited(status, body)) return 'rate_limited';
+
+    const discovery = body.business_discovery;
+    if (!discovery?.username) {
+      // Renamed, switched to a personal account, or deleted. Keep what we
+      // have, drop links that can no longer work, and try again next week.
+      result.graphErrors += 1;
+      await this.prisma.creatorProspect.update({
+        where: { id: prospect.id },
+        data: {
+          graphFetchedAt: now,
+          avatarUrl: this.isHosted(prospect.avatarUrl, cfg.baseUrl)
+            ? prospect.avatarUrl
+            : null,
+        },
+      });
+      return 'ok';
+    }
+
+    const previous = (prospect.graphPayload ?? {}) as GraphDiscovery;
+    const keep = new Set<string>();
+
+    const avatarUrl = await this.hostAvatar(
+      cfg,
+      prospect.id,
+      discovery.profile_picture_url,
+      prospect.avatarUrl,
+      result,
+    );
+    if (avatarUrl) keep.add(avatarUrl);
+
+    const posts = discovery.media?.data ?? [];
+    const previousHosted = new Map(
+      (previous.media?.data ?? [])
+        .filter((p) => p.id && p[HOSTED_IMAGE_FIELD])
+        .map((p) => [p.id as string, p[HOSTED_IMAGE_FIELD] as string]),
+    );
+    await Promise.all(
+      posts.slice(0, HOSTED_POSTS).map(async (post) => {
+        const already = post.id ? previousHosted.get(post.id) : undefined;
+        if (already && this.isHosted(already, cfg.baseUrl)) {
+          post[HOSTED_IMAGE_FIELD] = already;
+          keep.add(already);
+          return;
+        }
+        const source = post.thumbnail_url ?? post.media_url;
+        // A VIDEO's media_url is the video file itself; only use its thumbnail.
+        if (!source || (post.media_type === 'VIDEO' && !post.thumbnail_url)) {
+          return;
+        }
+        const url = await this.copy(
+          cfg,
+          `creators/instagram/${prospect.id}/posts/${safeKey(post.id ?? 'post')}`,
+          source,
+          result,
+        );
+        if (url) {
+          post[HOSTED_IMAGE_FIELD] = url;
+          keep.add(url);
+        }
+      }),
+    );
+
+    const metrics = metricsFromDiscovery(discovery);
+    await this.prisma.creatorProspect.update({
+      where: { id: prospect.id },
+      data: {
+        displayName: discovery.name || discovery.username || prospect.handle,
+        followerEstimate: discovery.followers_count ?? undefined,
+        avatarUrl: avatarUrl ?? null,
+        biography: discovery.biography ?? undefined,
+        website: discovery.website ?? undefined,
+        mediaCount: discovery.media_count ?? undefined,
+        engagementRate: metrics.engagementRate ?? undefined,
+        averageLikes: metrics.averageLikes ?? undefined,
+        averageComments: metrics.averageComments ?? undefined,
+        averageViews: metrics.averageViews ?? undefined,
+        metricSampleSize: metrics.sampleSize,
+        graphFetchedAt: now,
+        graphPayload: discovery,
+      },
+    });
+    result.refreshed += 1;
+
+    // Remove our copies that are no longer shown (old avatar, posts that
+    // dropped out of the latest three). Best effort.
+    const stale = [
+      prospect.avatarUrl,
+      ...(previous.media?.data ?? []).map((p) => p[HOSTED_IMAGE_FIELD]),
+    ].filter(
+      (u): u is string => !!u && this.isHosted(u, cfg.baseUrl) && !keep.has(u),
+    );
+    await Promise.all(stale.map((u) => this.remove(cfg, u)));
+    return 'ok';
   }
 
   private isHosted(url: string | null | undefined, baseUrl: string) {
@@ -226,7 +263,7 @@ export class CreatorMediaService {
   }
 
   private async hostAvatar(
-    cfg: NonNullable<ReturnType<CreatorMediaService['config']>>,
+    cfg: Config,
     prospectId: string,
     source: string | undefined | null,
     current: string | null,
@@ -253,7 +290,7 @@ export class CreatorMediaService {
   }
 
   private async copy(
-    cfg: NonNullable<ReturnType<CreatorMediaService['config']>>,
+    cfg: Config,
     keyWithoutExt: string,
     source: string,
     result: CreatorMediaResult,
@@ -286,7 +323,7 @@ export class CreatorMediaService {
   }
 
   private async put(
-    cfg: NonNullable<ReturnType<CreatorMediaService['config']>>,
+    cfg: Config,
     key: string,
     image: { buffer: Buffer; type: string },
   ) {
@@ -301,10 +338,7 @@ export class CreatorMediaService {
     );
   }
 
-  private async remove(
-    cfg: NonNullable<ReturnType<CreatorMediaService['config']>>,
-    url: string,
-  ) {
+  private async remove(cfg: Config, url: string) {
     try {
       await this.s3!.send(
         new DeleteObjectCommand({
