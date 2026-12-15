@@ -25,6 +25,7 @@
     "prisma:seed": "tsx scripts/seed-demo.ts",
     "graph:enrich": "tsx scripts/enrich-instagram-graph.ts",
     "graph:retry-token-failures": "tsx scripts/retry-graph-token-failures.ts",
+    "strength:report": "tsx scripts/strength-score-report.ts",
     "postinstall": "prisma generate"
   },
   "prisma": {
