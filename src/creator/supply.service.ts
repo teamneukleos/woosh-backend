@@ -1058,12 +1058,15 @@ function recentPostsFromPayload(payload: Prisma.JsonValue | null | undefined) {
           ? post.media_product_type
           : null,
     permalink: typeof post.permalink === 'string' ? post.permalink : null,
+    // Our hosted copy first; Instagram's own links expire after about a week.
     imageUrl:
-      typeof post.thumbnail_url === 'string'
-        ? post.thumbnail_url
-        : typeof post.media_url === 'string'
-          ? post.media_url
-          : null,
+      typeof post.woosh_image_url === 'string'
+        ? post.woosh_image_url
+        : typeof post.thumbnail_url === 'string'
+          ? post.thumbnail_url
+          : typeof post.media_url === 'string'
+            ? post.media_url
+            : null,
     likeCount: typeof post.like_count === 'number' ? post.like_count : null,
     commentsCount:
       typeof post.comments_count === 'number' ? post.comments_count : null,

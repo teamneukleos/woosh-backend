@@ -4,6 +4,7 @@ import { CronGuard } from '../common/guards/cron.guard';
 import { SocialOAuthService } from '../creator/social-oauth.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PayoutService } from '../payments/payout.service';
+import { CreatorMediaService } from './creator-media.service';
 import { WorkRemindersService } from './work-reminders.service';
 
 @ApiTags('internal')
@@ -16,6 +17,7 @@ export class JobsController {
     private readonly payouts: PayoutService,
     private readonly notifications: NotificationsService,
     private readonly reminders: WorkRemindersService,
+    private readonly creatorMedia: CreatorMediaService,
   ) {}
 
   @Post('social-metrics')
@@ -25,6 +27,16 @@ export class JobsController {
   })
   socialMetrics() {
     return this.oauth.refreshDue();
+  }
+
+  @Post('creator-media')
+  @ApiOperation({
+    summary: 'Copy creator avatars and post previews to our media storage',
+    description:
+      'Bearer WOOSH_CRON_SECRET. Hourly. Re-reads Instagram business_discovery for the creators refreshed longest ago (about a week), stores the avatar and the three post previews on S3 (MEDIA_BASE_URL) and updates their metrics.',
+  })
+  creatorMediaRefresh() {
+    return this.creatorMedia.run();
   }
 
   @Post('work-reminders')

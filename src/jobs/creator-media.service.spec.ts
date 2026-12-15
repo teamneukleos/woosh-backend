@@ -1,0 +1,240 @@
+/* eslint-disable @typescript-eslint/require-await, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- fetch, Prisma and S3 are hand-rolled fakes read back through jest mock calls. */
+import {
+  CreatorMediaService,
+  GraphTokenExpiredError,
+} from './creator-media.service';
+
+const BASE = 'https://media.example.test';
+const ENV = {
+  MEDIA_BUCKET: 'bucket',
+  MEDIA_BASE_URL: BASE,
+  META_IG_USER_ID: '17840000000000000',
+  META_IG_ACCESS_TOKEN: 'test-token',
+};
+
+function jsonResponse(status: number, body: unknown) {
+  return {
+    ok: status < 400,
+    status,
+    json: async () => body,
+    headers: new Headers({ 'content-type': 'application/json' }),
+  } as unknown as Response;
+}
+
+function imageResponse(bytes = 'img') {
+  const buf = Buffer.from(bytes);
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'image/jpeg' }),
+    arrayBuffer: async () =>
+      buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+  } as unknown as Response;
+}
+
+function discovery() {
+  return {
+    username: 'nancy',
+    name: 'Nancy',
+    followers_count: 1000,
+    media_count: 10,
+    profile_picture_url: 'https://cdn.ig/avatar.jpg',
+    media: {
+      data: [
+        {
+          id: 'p1',
+          media_type: 'VIDEO',
+          thumbnail_url: 'https://cdn.ig/p1.jpg',
+          media_url: 'https://cdn.ig/p1.mp4',
+          like_count: 10,
+          comments_count: 1,
+        },
+        {
+          id: 'p2',
+          media_type: 'IMAGE',
+          media_url: 'https://cdn.ig/p2.jpg',
+          like_count: 20,
+          comments_count: 2,
+        },
+        {
+          id: 'p3',
+          media_type: 'VIDEO',
+          media_url: 'https://cdn.ig/p3.mp4',
+          like_count: 30,
+          comments_count: 3,
+        },
+        {
+          id: 'p4',
+          media_type: 'IMAGE',
+          media_url: 'https://cdn.ig/p4.jpg',
+          like_count: 40,
+          comments_count: 4,
+        },
+      ],
+    },
+  };
+}
+
+describe('CreatorMediaService', () => {
+  const saved = { ...process.env };
+  let prisma: { creatorProspect: { findMany: jest.Mock; update: jest.Mock } };
+  let send: jest.Mock;
+  let service: CreatorMediaService;
+  let fetchMock: jest.Mock;
+
+  beforeEach(() => {
+    Object.assign(process.env, ENV);
+    prisma = {
+      creatorProspect: { findMany: jest.fn(), update: jest.fn() },
+    };
+    send = jest.fn().mockResolvedValue({});
+    service = new CreatorMediaService(prisma as never);
+    (service as unknown as { s3: unknown }).s3 = { send };
+    fetchMock = jest.fn((url: string) =>
+      Promise.resolve(
+        url.startsWith('https://graph.facebook.com')
+          ? jsonResponse(200, { business_discovery: discovery() })
+          : imageResponse(url),
+      ),
+    );
+    global.fetch = fetchMock as never;
+  });
+
+  afterEach(() => {
+    process.env = { ...saved };
+  });
+
+  it('does nothing until storage and the Instagram token are configured', async () => {
+    delete process.env.META_IG_ACCESS_TOKEN;
+    const result = await service.run();
+    expect(result.status).toBe('not_configured');
+    expect(prisma.creatorProspect.findMany).not.toHaveBeenCalled();
+  });
+
+  it('hosts the avatar and the first three post previews, never a video file', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      {
+        id: 'c1',
+        handle: 'nancy',
+        avatarUrl: 'https://cdn.ig/old.jpg',
+        graphPayload: {},
+      },
+    ]);
+
+    const result = await service.run(new Date('2026-12-15T00:00:00Z'));
+
+    expect(result).toMatchObject({
+      status: 'done',
+      refreshed: 1,
+      imagesUploaded: 3,
+    });
+    const data = prisma.creatorProspect.update.mock.calls[0][0].data;
+    expect(data.avatarUrl).toMatch(
+      new RegExp(`^${BASE}/creators/instagram/c1/avatar-[0-9a-f]{16}\\.jpg$`),
+    );
+    const posts = data.graphPayload.media.data;
+    expect(posts[0].woosh_image_url).toBe(
+      `${BASE}/creators/instagram/c1/posts/p1.jpg`,
+    );
+    expect(posts[1].woosh_image_url).toBe(
+      `${BASE}/creators/instagram/c1/posts/p2.jpg`,
+    );
+    expect(posts[2].woosh_image_url).toBeUndefined(); // video without a thumbnail
+    expect(posts[3].woosh_image_url).toBeUndefined(); // not shown
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      'https://cdn.ig/p3.mp4',
+      expect.anything(),
+    );
+    expect(data.followerEstimate).toBe(1000);
+    expect(data.graphFetchedAt).toEqual(new Date('2026-12-15T00:00:00Z'));
+  });
+
+  it('reuses hosted posts and deletes copies that are no longer shown', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      {
+        id: 'c1',
+        handle: 'nancy',
+        avatarUrl: `${BASE}/creators/instagram/c1/avatar-old.jpg`,
+        graphPayload: {
+          media: {
+            data: [
+              {
+                id: 'p1',
+                woosh_image_url: `${BASE}/creators/instagram/c1/posts/p1.jpg`,
+              },
+              {
+                id: 'p0',
+                woosh_image_url: `${BASE}/creators/instagram/c1/posts/p0.jpg`,
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    const result = await service.run();
+
+    expect(result.imagesUploaded).toBe(2); // new avatar + p2
+    const keys = send.mock.calls.map((c) => c[0].input.Key);
+    expect(keys).not.toContain('creators/instagram/c1/posts/p1.jpg');
+    const deleted = send.mock.calls
+      .filter((c) => c[0].constructor.name === 'DeleteObjectCommand')
+      .map((c) => c[0].input.Key)
+      .sort();
+    expect(deleted).toEqual([
+      'creators/instagram/c1/avatar-old.jpg',
+      'creators/instagram/c1/posts/p0.jpg',
+    ]);
+  });
+
+  it('stops the batch when Instagram rate-limits', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      { id: 'c1', handle: 'a', avatarUrl: null, graphPayload: {} },
+      { id: 'c2', handle: 'b', avatarUrl: null, graphPayload: {} },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(400, {
+        error: { code: 4, message: 'Application request limit reached' },
+      }),
+    );
+
+    const result = await service.run();
+
+    expect(result.status).toBe('rate_limited');
+    expect(prisma.creatorProspect.update).not.toHaveBeenCalled();
+  });
+
+  it('fails loudly when the token has expired', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      { id: 'c1', handle: 'a', avatarUrl: null, graphPayload: {} },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(400, {
+        error: { code: 190, message: 'Session has expired' },
+      }),
+    );
+
+    await expect(service.run()).rejects.toBeInstanceOf(GraphTokenExpiredError);
+  });
+
+  it('drops dead Instagram links when an account can no longer be read', async () => {
+    prisma.creatorProspect.findMany.mockResolvedValue([
+      {
+        id: 'c1',
+        handle: 'gone',
+        avatarUrl: 'https://cdn.ig/old.jpg',
+        graphPayload: {},
+      },
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(400, { error: { code: 110, message: 'Invalid user id' } }),
+    );
+
+    const result = await service.run();
+
+    expect(result.graphErrors).toBe(1);
+    expect(
+      prisma.creatorProspect.update.mock.calls[0][0].data.avatarUrl,
+    ).toBeNull();
+  });
+});

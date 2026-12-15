@@ -3,7 +3,7 @@ import {
   discoveryToProspectRecord,
   isRateLimited,
 } from '../../scripts/instagram-graph-client';
-import type { GraphDiscovery } from '../../scripts/instagram-graph-metrics';
+import type { GraphDiscovery } from './instagram-graph-metrics';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   createCreator,
