@@ -1,10 +1,15 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Optional,
 } from '@nestjs/common';
 import { DeliverableState } from '@prisma/client';
-import { canTransitionDeliverable, idempotencyMatches } from '../common/work-policy';
+import {
+  canTransitionDeliverable,
+  idempotencyMatches,
+} from '../common/work-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { WalletService } from '../payments/wallet.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -22,6 +27,7 @@ export class DeliverablesService {
     private readonly wallets: WalletService,
     private readonly storage: StorageService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async start(userId: string, deliverableId: string) {
@@ -29,9 +35,12 @@ export class DeliverablesService {
       deliverableId,
       userId,
     );
-    if (side !== 'creator') throw new ForbiddenException('Creator access required.');
+    if (side !== 'creator')
+      throw new ForbiddenException('Creator access required.');
     if (!deliverable.participant.termsAcceptedAt) {
-      throw new BadRequestException('Accept campaign terms before starting work.');
+      throw new BadRequestException(
+        'Accept campaign terms before starting work.',
+      );
     }
     if (deliverable.state !== DeliverableState.NOT_STARTED) {
       throw new BadRequestException('Deliverable has already started.');
@@ -47,13 +56,22 @@ export class DeliverablesService {
       data: { state: DeliverableState.IN_PROGRESS, startedAt: new Date() },
     });
     await this.audit(userId, 'deliverable.start', deliverable.id);
-    return { id: updated.id, state: updated.state, startedAt: updated.startedAt };
+    return {
+      id: updated.id,
+      state: updated.state,
+      startedAt: updated.startedAt,
+    };
   }
 
   async uploadDraft(
     userId: string,
     deliverableId: string,
-    file: { buffer: Buffer; originalname: string; mimetype: string; size: number },
+    file: {
+      buffer: Buffer;
+      originalname: string;
+      mimetype: string;
+      size: number;
+    },
     notes?: string,
   ) {
     try {
@@ -106,9 +124,12 @@ export class DeliverablesService {
       deliverableId,
       userId,
     );
-    if (side !== 'creator') throw new ForbiddenException('Creator access required.');
+    if (side !== 'creator')
+      throw new ForbiddenException('Creator access required.');
     if (!deliverable.participant.termsAcceptedAt) {
-      throw new BadRequestException('Accept campaign terms before submitting work.');
+      throw new BadRequestException(
+        'Accept campaign terms before submitting work.',
+      );
     }
     if (input.idempotencyKey) {
       const existing = await this.prisma.submission.findUnique({
@@ -125,10 +146,13 @@ export class DeliverablesService {
       deliverable.state !== DeliverableState.IN_PROGRESS &&
       deliverable.state !== DeliverableState.REVISION_REQUESTED
     ) {
-      throw new BadRequestException('This deliverable is not ready for a submission.');
+      throw new BadRequestException(
+        'This deliverable is not ready for a submission.',
+      );
     }
     const draftUrl = this.requireHttpUrl(input.draftUrl, 'submission URL');
-    const isRevision = deliverable.state === DeliverableState.REVISION_REQUESTED;
+    const isRevision =
+      deliverable.state === DeliverableState.REVISION_REQUESTED;
     const nextState = isRevision
       ? DeliverableState.RESUBMITTED
       : DeliverableState.DRAFT_SUBMITTED;
@@ -185,6 +209,12 @@ export class DeliverablesService {
       version: submission.version,
       draftUrl,
     });
+    this.posthog?.capture(userId, 'deliverable_submitted', {
+      deliverable_id: deliverableId,
+      campaign_id: deliverable.campaignId,
+      version: submission.version,
+      is_resubmission: submission.version > 1,
+    });
     return {
       id: submission.id,
       version: submission.version,
@@ -193,12 +223,17 @@ export class DeliverablesService {
     };
   }
 
-  async requestRevision(userId: string, deliverableId: string, reviewNotes: string) {
+  async requestRevision(
+    userId: string,
+    deliverableId: string,
+    reviewNotes: string,
+  ) {
     const { deliverable, side } = await this.access.requireDeliverableAccess(
       deliverableId,
       userId,
     );
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
     await this.workspace.requireBrandPermission(
       userId,
       deliverable.campaign.brandId,
@@ -206,17 +241,24 @@ export class DeliverablesService {
     );
     const notes = reviewNotes.trim();
     if (notes.length < 3 || notes.length > 2000) {
-      throw new BadRequestException('Revision feedback must be between 3 and 2,000 characters.');
+      throw new BadRequestException(
+        'Revision feedback must be between 3 and 2,000 characters.',
+      );
     }
     if (
       deliverable.state !== DeliverableState.DRAFT_SUBMITTED &&
       deliverable.state !== DeliverableState.RESUBMITTED
     ) {
-      throw new BadRequestException('Only a submitted draft can be returned for revision.');
+      throw new BadRequestException(
+        'Only a submitted draft can be returned for revision.',
+      );
     }
     const latest = deliverable.submissions[0];
     if (!latest) throw new BadRequestException('No submission to review.');
-    this.requireTransition(deliverable.state, DeliverableState.REVISION_REQUESTED);
+    this.requireTransition(
+      deliverable.state,
+      DeliverableState.REVISION_REQUESTED,
+    );
 
     await this.prisma.$transaction(async (tx) => {
       await tx.submission.update({
@@ -227,7 +269,10 @@ export class DeliverablesService {
         where: {
           id: deliverable.id,
           state: {
-            in: [DeliverableState.DRAFT_SUBMITTED, DeliverableState.RESUBMITTED],
+            in: [
+              DeliverableState.DRAFT_SUBMITTED,
+              DeliverableState.RESUBMITTED,
+            ],
           },
         },
         data: { state: DeliverableState.REVISION_REQUESTED },
@@ -245,6 +290,10 @@ export class DeliverablesService {
       dedupeKey: `deliverable-revision:${latest.id}`,
     });
     await this.audit(userId, 'deliverable.revision_requested', deliverableId);
+    this.posthog?.capture(userId, 'deliverable_revision_requested', {
+      deliverable_id: deliverableId,
+      campaign_id: deliverable.campaignId,
+    });
     return { id: deliverableId, state: DeliverableState.REVISION_REQUESTED };
   }
 
@@ -253,7 +302,8 @@ export class DeliverablesService {
       deliverableId,
       userId,
     );
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
     await this.workspace.requireBrandPermission(
       userId,
       deliverable.campaign.brandId,
@@ -279,7 +329,10 @@ export class DeliverablesService {
         where: {
           id: deliverable.id,
           state: {
-            in: [DeliverableState.DRAFT_SUBMITTED, DeliverableState.RESUBMITTED],
+            in: [
+              DeliverableState.DRAFT_SUBMITTED,
+              DeliverableState.RESUBMITTED,
+            ],
           },
         },
         data: { state: DeliverableState.APPROVED },
@@ -288,13 +341,24 @@ export class DeliverablesService {
         throw new BadRequestException('Deliverable already reviewed.');
       }
       // Same transaction: if the payment was never reserved, the approval rolls back too.
-      await this.wallets.approveOnDeliverableApprove(tx, deliverable.participant.id, userId);
+      await this.wallets.approveOnDeliverableApprove(
+        tx,
+        deliverable.participant.id,
+        userId,
+      );
       // Final outstanding deliverable approved → the 72-hour hold starts now.
-      return this.wallets.scheduleReleaseIfFinal(tx, deliverable.participant.id, userId);
+      return this.wallets.scheduleReleaseIfFinal(
+        tx,
+        deliverable.participant.id,
+        userId,
+      );
     });
 
     if (release) {
-      await this.wallets.notifyReleaseScheduled(release.obligationId, release.availableAt);
+      await this.wallets.notifyReleaseScheduled(
+        release.obligationId,
+        release.availableAt,
+      );
     }
     await this.notifications.create({
       userId: deliverable.participant.creator.userId,
@@ -305,6 +369,10 @@ export class DeliverablesService {
       dedupeKey: `deliverable-approved:${deliverable.id}`,
     });
     await this.audit(userId, 'deliverable.approve', deliverableId);
+    this.posthog?.capture(userId, 'deliverable_approved', {
+      deliverable_id: deliverableId,
+      campaign_id: deliverable.campaignId,
+    });
     return {
       id: deliverableId,
       state: DeliverableState.APPROVED,
@@ -317,12 +385,15 @@ export class DeliverablesService {
       deliverableId,
       userId,
     );
-    if (side !== 'creator') throw new ForbiddenException('Creator access required.');
+    if (side !== 'creator')
+      throw new ForbiddenException('Creator access required.');
     if (
       deliverable.state !== DeliverableState.APPROVED &&
       deliverable.state !== DeliverableState.SCHEDULED
     ) {
-      throw new BadRequestException('Only approved content can be marked live.');
+      throw new BadRequestException(
+        'Only approved content can be marked live.',
+      );
     }
     const parsed = this.requireHttpUrl(liveUrl, 'published content URL');
     const latest = deliverable.submissions[0];
@@ -347,7 +418,8 @@ export class DeliverablesService {
       deliverableId,
       userId,
     );
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
     await this.workspace.requireBrandPermission(
       userId,
       deliverable.campaign.brandId,
@@ -401,7 +473,9 @@ export class DeliverablesService {
 
   private requireTransition(from: DeliverableState, to: DeliverableState) {
     if (!canTransitionDeliverable(from, to)) {
-      throw new BadRequestException(`Deliverable cannot move from ${from} to ${to}.`);
+      throw new BadRequestException(
+        `Deliverable cannot move from ${from} to ${to}.`,
+      );
     }
   }
 
@@ -418,7 +492,12 @@ export class DeliverablesService {
     return parsed.toString();
   }
 
-  private async audit(actorId: string, action: string, targetId: string, after?: object) {
+  private async audit(
+    actorId: string,
+    action: string,
+    targetId: string,
+    after?: object,
+  ) {
     await this.prisma.auditEvent.create({
       data: {
         actorId,

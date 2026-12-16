@@ -1,9 +1,11 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   ApplicationStatus,
@@ -20,7 +22,10 @@ import {
   priceCommission,
 } from '../common/fees';
 import { hasPermission } from '../common/permissions';
-import { canRespondToOffer, canWithdrawApplication } from '../common/work-policy';
+import {
+  canRespondToOffer,
+  canWithdrawApplication,
+} from '../common/work-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { applicableCommissionBps } from '../payments/commission.service';
 import { WalletService } from '../payments/wallet.service';
@@ -29,7 +34,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { acceptCompensation } from './accept-terms';
 import type { ApplyBriefDto } from './dto/apply-brief.dto';
 
-const ACCEPT_RATE_THRESHOLD = Number(process.env.WOOSH_ACCEPT_RATE_THRESHOLD ?? '500000');
+const ACCEPT_RATE_THRESHOLD = Number(
+  process.env.WOOSH_ACCEPT_RATE_THRESHOLD ?? '500000',
+);
 
 type DeliverableSpec = {
   title?: string;
@@ -45,9 +52,15 @@ export class SelectionService {
     private readonly workspace: WorkspaceService,
     private readonly wallets: WalletService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
-  async apply(userId: string, creatorProfileId: string, briefId: string, input: ApplyBriefDto) {
+  async apply(
+    userId: string,
+    creatorProfileId: string,
+    briefId: string,
+    input: ApplyBriefDto,
+  ) {
     const [brief, creator] = await Promise.all([
       this.prisma.brief.findUnique({ where: { id: briefId } }),
       this.prisma.creatorProfile.findUnique({
@@ -65,7 +78,10 @@ export class SelectionService {
         'Finish your profile setup before applying to this brief.',
       );
     }
-    if (brief.status !== BriefStatus.OPEN && brief.status !== BriefStatus.SELECTING) {
+    if (
+      brief.status !== BriefStatus.OPEN &&
+      brief.status !== BriefStatus.SELECTING
+    ) {
       throw new BadRequestException('Brief is not accepting applications.');
     }
     if (brief.applicationDeadline && brief.applicationDeadline < new Date()) {
@@ -75,7 +91,9 @@ export class SelectionService {
       where: { briefId: brief.id, status: ApplicationStatus.ACCEPTED },
     });
     if (brief.maxCreators && acceptedCount >= brief.maxCreators) {
-      throw new BadRequestException('This brief has filled all creator places.');
+      throw new BadRequestException(
+        'This brief has filled all creator places.',
+      );
     }
     if (brief.distribution === BriefDistribution.INVITE_ONLY) {
       const invited = await this.prisma.briefInvitation.findUnique({
@@ -83,7 +101,11 @@ export class SelectionService {
           briefId_creatorProfileId: { briefId: brief.id, creatorProfileId },
         },
       });
-      if (!invited || invited.status === 'DECLINED' || invited.status === 'EXPIRED') {
+      if (
+        !invited ||
+        invited.status === 'DECLINED' ||
+        invited.status === 'EXPIRED'
+      ) {
         throw new ForbiddenException('This brief is invitation-only.');
       }
     }
@@ -106,14 +128,19 @@ export class SelectionService {
         },
       });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
         throw new ConflictException('You already applied to this brief.');
       }
       throw error;
     }
 
     const invitation = await this.prisma.briefInvitation.findUnique({
-      where: { briefId_creatorProfileId: { briefId: brief.id, creatorProfileId } },
+      where: {
+        briefId_creatorProfileId: { briefId: brief.id, creatorProfileId },
+      },
     });
     if (invitation) {
       await this.prisma.briefInvitation.update({
@@ -159,13 +186,38 @@ export class SelectionService {
       href: `/app/briefs/${brief.id}`,
       dedupePrefix: `application-received:${application.id}`,
     });
-    await this.audit(userId, 'application.create', 'Application', application.id);
-    return { id: application.id, status: application.status, briefId: application.briefId };
+    await this.audit(
+      userId,
+      'application.create',
+      'Application',
+      application.id,
+    );
+    this.posthog?.capture(
+      userId,
+      'brief_application_submitted',
+      {
+        application_id: application.id,
+        brief_id: brief.id,
+        brand_id: brief.brandId,
+        via_invitation: Boolean(invitation),
+        proposed_rate: input.proposedRate != null,
+      },
+      { groups: { brand: brief.brandId } },
+    );
+    return {
+      id: application.id,
+      status: application.status,
+      briefId: application.briefId,
+    };
   }
 
   async withdraw(userId: string, applicationId: string, reason?: string) {
-    const { application, side } = await this.requireApplicationAccess(applicationId, userId);
-    if (side !== 'creator') throw new ForbiddenException('Creator access required.');
+    const { application, side } = await this.requireApplicationAccess(
+      applicationId,
+      userId,
+    );
+    if (side !== 'creator')
+      throw new ForbiddenException('Creator access required.');
     if (!canWithdrawApplication(application.status)) {
       throw new BadRequestException('Application can no longer be withdrawn.');
     }
@@ -183,20 +235,31 @@ export class SelectionService {
         },
       });
     });
-    await this.audit(userId, 'application.withdraw', 'Application', applicationId);
+    await this.audit(
+      userId,
+      'application.withdraw',
+      'Application',
+      applicationId,
+    );
     return updated;
   }
 
   async shortlist(userId: string, applicationId: string) {
-    const { application, side } = await this.requireApplicationAccess(applicationId, userId);
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
+    const { application, side } = await this.requireApplicationAccess(
+      applicationId,
+      userId,
+    );
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
     await this.workspace.requireBrandPermission(
       userId,
       application.brief.brandId,
       'briefs.manage',
     );
     if (application.status !== ApplicationStatus.APPLIED) {
-      throw new BadRequestException('Only new applications can be shortlisted.');
+      throw new BadRequestException(
+        'Only new applications can be shortlisted.',
+      );
     }
     const updated = await this.prisma.application.update({
       where: { id: applicationId },
@@ -212,13 +275,22 @@ export class SelectionService {
       href: `/app/jobs/${updated.briefId}`,
       dedupeKey: `application-shortlisted:${updated.id}`,
     });
-    await this.audit(userId, 'application.shortlist', 'Application', applicationId);
+    await this.audit(
+      userId,
+      'application.shortlist',
+      'Application',
+      applicationId,
+    );
     return { id: updated.id, status: updated.status };
   }
 
   async decline(userId: string, applicationId: string) {
-    const { application, side } = await this.requireApplicationAccess(applicationId, userId);
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
+    const { application, side } = await this.requireApplicationAccess(
+      applicationId,
+      userId,
+    );
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
     await this.workspace.requireBrandPermission(
       userId,
       application.brief.brandId,
@@ -243,7 +315,12 @@ export class SelectionService {
       href: `/app/jobs/${updated.briefId}`,
       dedupeKey: `application-declined:${updated.id}`,
     });
-    await this.audit(userId, 'application.decline', 'Application', applicationId);
+    await this.audit(
+      userId,
+      'application.decline',
+      'Application',
+      applicationId,
+    );
     return { id: updated.id, status: updated.status };
   }
 
@@ -256,12 +333,15 @@ export class SelectionService {
       expectedCommissionRateBps?: number;
     } = {},
   ) {
-    const { application: accessApp, side } = await this.requireApplicationAccess(
-      applicationId,
+    const { application: accessApp, side } =
+      await this.requireApplicationAccess(applicationId, userId);
+    if (side !== 'brand')
+      throw new ForbiddenException('Brand access required.');
+    await this.workspace.requireBrandPermission(
       userId,
+      accessApp.brief.brandId,
+      'briefs.manage',
     );
-    if (side !== 'brand') throw new ForbiddenException('Brand access required.');
-    await this.workspace.requireBrandPermission(userId, accessApp.brief.brandId, 'briefs.manage');
 
     const application = await this.prisma.application.findUnique({
       where: { id: applicationId },
@@ -284,10 +364,14 @@ export class SelectionService {
 
     const terms = acceptCompensation(application);
     if (terms.awaitingAgreement) {
-      throw new BadRequestException('The creator must agree to the active offer first.');
+      throw new BadRequestException(
+        'The creator must agree to the active offer first.',
+      );
     }
     if (terms.amount == null) {
-      throw new BadRequestException('No agreed rate — accept or counter an offer first.');
+      throw new BadRequestException(
+        'No agreed rate — accept or counter an offer first.',
+      );
     }
     const rateNum = terms.amount;
     const approvalLimit = await this.assertCanAcceptRate(
@@ -334,19 +418,28 @@ export class SelectionService {
       const claimed = await tx.application.updateMany({
         where: {
           id: applicationId,
-          status: { in: [ApplicationStatus.APPLIED, ApplicationStatus.SHORTLISTED] },
+          status: {
+            in: [ApplicationStatus.APPLIED, ApplicationStatus.SHORTLISTED],
+          },
         },
         data: { status: ApplicationStatus.ACCEPTED },
       });
       if (claimed.count !== 1) {
-        throw new ConflictException('This application has already been accepted or closed.');
+        throw new ConflictException(
+          'This application has already been accepted or closed.',
+        );
       }
       if (application.brief.maxCreators != null) {
         const accepted = await tx.application.count({
-          where: { briefId: application.briefId, status: ApplicationStatus.ACCEPTED },
+          where: {
+            briefId: application.briefId,
+            status: ApplicationStatus.ACCEPTED,
+          },
         });
         if (accepted > application.brief.maxCreators) {
-          throw new BadRequestException('This brief has filled all creator places.');
+          throw new BadRequestException(
+            'This brief has filled all creator places.',
+          );
         }
       }
       const created = await tx.campaign.create({
@@ -379,7 +472,8 @@ export class SelectionService {
     });
 
     const participant = campaign.participants[0];
-    if (!participant) throw new BadRequestException('Campaign participant missing.');
+    if (!participant)
+      throw new BadRequestException('Campaign participant missing.');
 
     let obligation: Awaited<ReturnType<WalletService['commitOnAccept']>>;
     try {
@@ -402,7 +496,10 @@ export class SelectionService {
           data: { status: application.status },
         });
         const stillAccepted = await tx.application.count({
-          where: { briefId: application.briefId, status: ApplicationStatus.ACCEPTED },
+          where: {
+            briefId: application.briefId,
+            status: ApplicationStatus.ACCEPTED,
+          },
         });
         if (!stillAccepted) {
           await tx.brief.updateMany({
@@ -435,9 +532,39 @@ export class SelectionService {
       href: `/app/campaigns/${campaign.id}`,
       dedupeKey: `application-accepted:${applicationId}`,
     });
-    await this.audit(userId, 'application.accept', 'Application', applicationId, {
-      campaignId: campaign.id,
-    });
+    await this.audit(
+      userId,
+      'application.accept',
+      'Application',
+      applicationId,
+      {
+        campaignId: campaign.id,
+      },
+    );
+    this.posthog?.capture(
+      userId,
+      'creator_hired',
+      {
+        campaign_id: campaign.id,
+        application_id: applicationId,
+        brief_id: application.briefId,
+        brand_id: application.brief.brandId,
+        agreed_rate: rateNum,
+        currency: application.currency,
+        platform_fee: asNumber(obligation.platformFee) ?? 0,
+      },
+      { groups: { brand: application.brief.brandId } },
+    );
+    this.posthog?.capture(
+      application.creator.userId,
+      'creator_hired_received',
+      {
+        campaign_id: campaign.id,
+        brief_id: application.briefId,
+        agreed_rate: rateNum,
+        currency: application.currency,
+      },
+    );
 
     return {
       campaignId: campaign.id,
@@ -463,7 +590,10 @@ export class SelectionService {
     amount: number,
     message?: string,
   ) {
-    const { application, side } = await this.requireApplicationAccess(applicationId, userId);
+    const { application, side } = await this.requireApplicationAccess(
+      applicationId,
+      userId,
+    );
     if (side === 'brand') {
       await this.workspace.requireBrandPermission(
         userId,
@@ -482,7 +612,9 @@ export class SelectionService {
       orderBy: { createdAt: 'desc' },
     });
     if (latest?.createdById === userId) {
-      throw new BadRequestException('Wait for the other party to respond to your offer.');
+      throw new BadRequestException(
+        'Wait for the other party to respond to your offer.',
+      );
     }
     const offer = await this.prisma.$transaction(async (tx) => {
       await tx.offer.updateMany({
@@ -501,7 +633,8 @@ export class SelectionService {
         },
       });
     });
-    const conversation = await this.ensureApplicationConversation(applicationId);
+    const conversation =
+      await this.ensureApplicationConversation(applicationId);
     await this.prisma.message.create({
       data: {
         conversationId: conversation.id,
@@ -517,7 +650,13 @@ export class SelectionService {
       body: `${side === 'brand' ? 'The brand' : application.creator.displayName} proposed ${application.currency} ${amount.toLocaleString()} for ${application.brief.title}.`,
     });
     await this.audit(userId, 'offer.counter', 'Offer', offer.id);
-    return { id: offer.id, amount, currency: application.currency, status: offer.status, side };
+    return {
+      id: offer.id,
+      amount,
+      currency: application.currency,
+      status: offer.status,
+      side,
+    };
   }
 
   async agreeOffer(userId: string, offerId: string) {
@@ -528,7 +667,10 @@ export class SelectionService {
       },
     });
     if (!offer) throw new NotFoundException('Offer not found.');
-    const access = await this.requireApplicationAccess(offer.applicationId, userId);
+    const access = await this.requireApplicationAccess(
+      offer.applicationId,
+      userId,
+    );
     if (access.side === 'brand') {
       await this.workspace.requireBrandPermission(
         userId,
@@ -544,14 +686,17 @@ export class SelectionService {
         applicationStatus: offer.application.status,
       })
     ) {
-      throw new BadRequestException('The other party cannot accept this offer now.');
+      throw new BadRequestException(
+        'The other party cannot accept this offer now.',
+      );
     }
     const updated = await this.prisma.$transaction(async (tx) => {
       const agreed = await tx.offer.updateMany({
         where: { id: offer.id, status: { in: ['OPEN', 'COUNTERED'] } },
         data: { status: 'AGREED' },
       });
-      if (agreed.count !== 1) throw new BadRequestException('Offer has already changed.');
+      if (agreed.count !== 1)
+        throw new BadRequestException('Offer has already changed.');
       await tx.offer.updateMany({
         where: {
           applicationId: offer.applicationId,
@@ -562,7 +707,9 @@ export class SelectionService {
       });
       return tx.offer.findUniqueOrThrow({ where: { id: offer.id } });
     });
-    const conversation = await this.ensureApplicationConversation(offer.applicationId);
+    const conversation = await this.ensureApplicationConversation(
+      offer.applicationId,
+    );
     await this.prisma.message.create({
       data: {
         conversationId: conversation.id,
@@ -572,16 +719,30 @@ export class SelectionService {
         body: `Offer agreed at ${offer.amount} ${offer.currency}`,
       },
     });
-    await this.notifyOfferCounterparty(access.side, access.application, offer.id, {
-      type: 'offer.agreed',
-      title: 'Offer accepted',
-      body: `${access.side === 'brand' ? 'The brand' : access.application.creator.displayName} accepted ${offer.currency} ${Number(offer.amount).toLocaleString()} for ${access.application.brief.title}.`,
-    });
+    await this.notifyOfferCounterparty(
+      access.side,
+      access.application,
+      offer.id,
+      {
+        type: 'offer.agreed',
+        title: 'Offer accepted',
+        body: `${access.side === 'brand' ? 'The brand' : access.application.creator.displayName} accepted ${offer.currency} ${Number(offer.amount).toLocaleString()} for ${access.application.brief.title}.`,
+      },
+    );
     await this.audit(userId, 'offer.accept', 'Offer', offer.id);
-    return { id: updated.id, status: updated.status, amount: Number(updated.amount) };
+    return {
+      id: updated.id,
+      status: updated.status,
+      amount: Number(updated.amount),
+    };
   }
 
-  async moderateCreator(adminId: string, creatorProfileId: string, approve: boolean, reason?: string) {
+  async moderateCreator(
+    adminId: string,
+    creatorProfileId: string,
+    approve: boolean,
+    reason?: string,
+  ) {
     await this.workspace.requirePlatformAdmin(adminId);
     const existing = await this.prisma.creatorProfile.findUnique({
       where: { id: creatorProfileId },
@@ -595,7 +756,9 @@ export class SelectionService {
             profileVisible: true,
             verifiedAt: new Date(),
             moderationNotes: null,
-            avatarStatus: existing.avatarUrl ? 'APPROVED' : existing.avatarStatus,
+            avatarStatus: existing.avatarUrl
+              ? 'APPROVED'
+              : existing.avatarStatus,
             coverStatus: existing.coverUrl ? 'APPROVED' : existing.coverStatus,
           }
         : {
@@ -611,7 +774,9 @@ export class SelectionService {
       title: approve ? 'Your creator profile is live' : 'Profile needs changes',
       body:
         reason ||
-        (approve ? 'Brands can now discover you.' : 'Review the feedback and resubmit.'),
+        (approve
+          ? 'Brands can now discover you.'
+          : 'Review the feedback and resubmit.'),
       href: '/app/profile',
     });
     await this.audit(
@@ -667,9 +832,13 @@ export class SelectionService {
 
   async bootstrapAdmin(userId: string) {
     if (process.env.NODE_ENV === 'production') {
-      throw new ForbiddenException('Admin bootstrap is disabled in production.');
+      throw new ForbiddenException(
+        'Admin bootstrap is disabled in production.',
+      );
     }
-    const existing = await this.prisma.user.count({ where: { isPlatformAdmin: true } });
+    const existing = await this.prisma.user.count({
+      where: { isPlatformAdmin: true },
+    });
     if (existing > 0) {
       throw new ConflictException('A platform admin already exists.');
     }
@@ -677,7 +846,10 @@ export class SelectionService {
       where: { id: userId },
       data: { isPlatformAdmin: true },
     });
-    return { ok: true, message: 'This account is now a platform admin (local only).' };
+    return {
+      ok: true,
+      message: 'This account is now a platform admin (local only).',
+    };
   }
 
   /**
@@ -726,7 +898,10 @@ export class SelectionService {
     }
   }
 
-  private async requireApplicationAccess(applicationId: string, userId: string) {
+  private async requireApplicationAccess(
+    applicationId: string,
+    userId: string,
+  ) {
     const [actor, application] = await Promise.all([
       this.workspace.getWorkActor(userId),
       this.prisma.application.findUnique({
@@ -738,17 +913,24 @@ export class SelectionService {
     const side =
       actor.creatorProfileId === application.creatorProfileId
         ? 'creator'
-        : actor.isPlatformAdmin || actor.brandIds.includes(application.brief.brandId)
+        : actor.isPlatformAdmin ||
+            actor.brandIds.includes(application.brief.brandId)
           ? 'brand'
           : null;
-    if (!side) throw new ForbiddenException('You cannot access this application.');
+    if (!side)
+      throw new ForbiddenException('You cannot access this application.');
     return { actor, application, side };
   }
 
   /** The side that did not act: the creator, or everyone who can see the brand. */
   private async notifyOfferCounterparty(
     actorSide: string,
-    application: { id: string; briefId: string; brief: { brandId: string }; creator: { userId: string } },
+    application: {
+      id: string;
+      briefId: string;
+      brief: { brandId: string };
+      creator: { userId: string };
+    },
     offerId: string,
     input: { type: string; title: string; body: string },
   ) {
@@ -779,7 +961,10 @@ export class SelectionService {
         type: ConversationType.APPLICATION,
         applicationId,
         messages: {
-          create: { isSystem: true, body: 'Conversation started for this application.' },
+          create: {
+            isSystem: true,
+            body: 'Conversation started for this application.',
+          },
         },
       },
     });

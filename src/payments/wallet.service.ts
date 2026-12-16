@@ -1,9 +1,11 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -49,6 +51,7 @@ export class WalletService {
     private readonly prisma: PrismaService,
     private readonly workspace: WorkspaceService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async getOrCreate(brandId: string, currency = 'NGN') {
@@ -176,7 +179,9 @@ export class WalletService {
       }
     }
     if (!customer) {
-      throw new BadRequestException('Could not create a Paystack customer for this brand.');
+      throw new BadRequestException(
+        'Could not create a Paystack customer for this brand.',
+      );
     }
 
     await updatePaystackCustomer(customer.customer_code, {
@@ -236,13 +241,16 @@ export class WalletService {
 
     if (!paystackConfigured()) {
       if (process.env.NODE_ENV === 'production') {
-        throw new ForbiddenException('Paystack is required for bank transfer in production.');
+        throw new ForbiddenException(
+          'Paystack is required for bank transfer in production.',
+        );
       }
       const accountNumber = mockDvaAccountNumber(input.brandId);
       const updated = await this.prisma.brandWallet.update({
         where: { id: wallet.id },
         data: {
-          paystackCustomerCode: wallet.paystackCustomerCode ?? `test_${input.brandId}`,
+          paystackCustomerCode:
+            wallet.paystackCustomerCode ?? `test_${input.brandId}`,
           dvaAccountName: `${firstName} ${lastName}`.trim(),
           dvaBankName: 'Test Bank',
           encryptedDvaAccountNumber: encryptAccountNumber(accountNumber),
@@ -286,7 +294,10 @@ export class WalletService {
             action: 'wallet.dva.assign',
             targetType: 'BrandWallet',
             targetId: wallet.id,
-            after: { brandId: input.brandId, preferredBank: preferredDvaBank() },
+            after: {
+              brandId: input.brandId,
+              preferredBank: preferredDvaBank(),
+            },
           },
         });
         return {
@@ -315,13 +326,26 @@ export class WalletService {
           action: 'wallet.dva.create',
           targetType: 'BrandWallet',
           targetId: wallet.id,
-          after: { brandId: input.brandId, last4: assigned.account_number.slice(-4) },
+          after: {
+            brandId: input.brandId,
+            last4: assigned.account_number.slice(-4),
+          },
         },
       });
-      return { status: 'ready' as const, dva: updated ? this.presentDva(updated) : null };
+      return {
+        status: 'ready' as const,
+        dva: updated ? this.presentDva(updated) : null,
+      };
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Could not create a virtual account.';
-      if (error instanceof PaystackError && paystackNeedsIdentification(message) && !identifying) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Could not create a virtual account.';
+      if (
+        error instanceof PaystackError &&
+        paystackNeedsIdentification(message) &&
+        !identifying
+      ) {
         return {
           status: 'needs_identification' as const,
           message:
@@ -346,13 +370,16 @@ export class WalletService {
         error instanceof Error ? error.message : 'Payments are not configured.',
       );
     }
-    if (input.amount <= 0) throw new BadRequestException('Amount must be positive.');
+    if (input.amount <= 0)
+      throw new BadRequestException('Amount must be positive.');
     const wallet = await this.getOrCreate(input.brandId);
     const reference = `fund_${input.brandId.slice(-8)}_${randomUUID().slice(0, 8)}`;
 
     if (!paystackConfigured()) {
       if (process.env.NODE_ENV === 'production') {
-        throw new ForbiddenException('Paystack is required for wallet top-up in production.');
+        throw new ForbiddenException(
+          'Paystack is required for wallet top-up in production.',
+        );
       }
       const updated = await this.prisma.brandWallet.update({
         where: { id: wallet.id },
@@ -379,6 +406,18 @@ export class WalletService {
           after: { amount: input.amount, balance: asNumber(updated.balance) },
         },
       });
+      this.posthog?.capture(
+        input.actorUserId,
+        'wallet_funded',
+        {
+          brand_id: input.brandId,
+          amount: input.amount,
+          currency: wallet.currency,
+          mode: 'test',
+          reference,
+        },
+        { groups: { brand: input.brandId } },
+      );
       return {
         mode: 'test' as const,
         balance: asNumber(updated.balance) ?? 0,
@@ -421,6 +460,17 @@ export class WalletService {
         after: { amount: input.amount, reference },
       },
     });
+    this.posthog?.capture(
+      input.actorUserId,
+      'wallet_topup_started',
+      {
+        brand_id: input.brandId,
+        amount: input.amount,
+        currency: wallet.currency,
+        reference,
+      },
+      { groups: { brand: input.brandId } },
+    );
     return {
       mode: 'paystack' as const,
       authorizationUrl: init.authorization_url,
@@ -435,18 +485,30 @@ export class WalletService {
       throw new BadRequestException('Paystack did not confirm this payment.');
     }
     const brandId =
-      typeof charge.metadata?.brandId === 'string' ? charge.metadata.brandId : '';
+      typeof charge.metadata?.brandId === 'string'
+        ? charge.metadata.brandId
+        : '';
     if (!brandId) {
       throw new BadRequestException('This payment is missing a brand.');
     }
-    if (charge.metadata?.purpose && charge.metadata.purpose !== 'wallet_topup') {
-      throw new BadRequestException('This Paystack charge is not a wallet top-up.');
+    if (
+      charge.metadata?.purpose &&
+      charge.metadata.purpose !== 'wallet_topup'
+    ) {
+      throw new BadRequestException(
+        'This Paystack charge is not a wallet top-up.',
+      );
     }
-    await this.workspace.requireBrandPermission(userId, brandId, 'payments.approve');
+    await this.workspace.requireBrandPermission(
+      userId,
+      brandId,
+      'payments.approve',
+    );
     return this.creditFromPaystack({
       reference: charge.reference,
       amountKobo: charge.amount,
       brandId,
+      actorUserId: userId,
     });
   }
 
@@ -456,7 +518,13 @@ export class WalletService {
    * only incremented by the request that wins the PENDING→SUCCEEDED claim, or that inserts
    * the unique `fund_<reference>` ledger row. Every other caller is a no-op.
    */
-  async creditFromPaystack(input: { reference: string; amountKobo: number; brandId: string }) {
+  async creditFromPaystack(input: {
+    reference: string;
+    amountKobo: number;
+    brandId: string;
+    /** Who paid, when known (browser verify callback, or top-up metadata on the webhook). */
+    actorUserId?: string;
+  }) {
     const amountMajor = input.amountKobo / 100;
     const wallet = await this.getOrCreate(input.brandId);
     let credited = false;
@@ -507,11 +575,24 @@ export class WalletService {
       });
     } catch (error) {
       const alreadyCredited =
-        error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002';
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002';
       if (!alreadyCredited) throw error;
     }
     // After commit, and only from the call that credited: webhook retries stay silent.
     if (credited) {
+      this.posthog?.capture(
+        input.actorUserId ?? `brand:${input.brandId}`,
+        'wallet_funded',
+        {
+          brand_id: input.brandId,
+          amount: amountMajor,
+          currency: wallet.currency,
+          mode: 'paystack',
+          reference: input.reference,
+        },
+        { groups: { brand: input.brandId }, personless: !input.actorUserId },
+      );
       await this.notifications.notifyBrand(input.brandId, {
         type: 'wallet.funded',
         title: 'Wallet funded',
@@ -666,7 +747,9 @@ export class WalletService {
       data: { updatedAt: new Date() },
     });
     const obligation = locked.count
-      ? await tx.paymentObligation.findUnique({ where: { campaignParticipantId } })
+      ? await tx.paymentObligation.findUnique({
+          where: { campaignParticipantId },
+        })
       : null;
     if (!obligation || !(await hasReservedFunds(tx, obligation))) {
       throw new BadRequestException(
@@ -684,7 +767,9 @@ export class WalletService {
       data: { status: 'APPROVED', approvedAt: new Date() },
     });
     if (claimed.count !== 1) {
-      throw new BadRequestException('Payment changed while approving; refresh and try again.');
+      throw new BadRequestException(
+        'Payment changed while approving; refresh and try again.',
+      );
     }
     await tx.auditEvent.create({
       data: {
@@ -732,7 +817,10 @@ export class WalletService {
         action: 'payment.release.schedule',
         targetType: 'PaymentObligation',
         targetId: obligation.id,
-        after: { availableAt: availableAt.toISOString(), trigger: 'final_approval' },
+        after: {
+          availableAt: availableAt.toISOString(),
+          trigger: 'final_approval',
+        },
       },
     });
     return { obligationId: obligation.id, availableAt };
@@ -762,7 +850,10 @@ export class WalletService {
    * Completion path (Mark complete). Only schedules a release that approval has not already
    * scheduled; it never restarts or extends an existing 72-hour hold.
    */
-  async scheduleRelease(campaignParticipantId: string, completedAt = new Date()) {
+  async scheduleRelease(
+    campaignParticipantId: string,
+    completedAt = new Date(),
+  ) {
     const obligation = await this.prisma.paymentObligation.findUnique({
       where: { campaignParticipantId },
     });
@@ -773,8 +864,11 @@ export class WalletService {
       where: { id: obligation.id, status: 'APPROVED', availableAt: null },
       data: { availableAt },
     });
-    if (scheduled.count === 1) await this.notifyReleaseScheduled(obligation.id, availableAt);
-    return this.prisma.paymentObligation.findUnique({ where: { id: obligation.id } });
+    if (scheduled.count === 1)
+      await this.notifyReleaseScheduled(obligation.id, availableAt);
+    return this.prisma.paymentObligation.findUnique({
+      where: { id: obligation.id },
+    });
   }
 }
 
@@ -798,16 +892,17 @@ export async function hasReservedFunds(
   });
   return Boolean(
     reservation &&
-      reservation.status === 'SUCCEEDED' &&
-      reservation.obligationId === obligation.id &&
-      Number(reservation.amount) >= obligationBrandTotal(obligation),
+    reservation.status === 'SUCCEEDED' &&
+    reservation.obligationId === obligation.id &&
+    Number(reservation.amount) >= obligationBrandTotal(obligation),
   );
 }
 
 function normalizeNgPhone(raw: string) {
   const digits = raw.replace(/\D/g, '');
   if (digits.startsWith('234') && digits.length >= 13) return `+${digits}`;
-  if (digits.startsWith('0') && digits.length === 11) return `+234${digits.slice(1)}`;
+  if (digits.startsWith('0') && digits.length === 11)
+    return `+234${digits.slice(1)}`;
   if (digits.length === 10) return `+234${digits}`;
   throw new BadRequestException('Enter a valid Nigerian phone number.');
 }

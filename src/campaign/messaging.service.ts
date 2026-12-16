@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { PosthogService } from '../posthog/posthog.service';
+import { BadRequestException, Injectable, Optional } from '@nestjs/common';
 import { hasOrgWideBrandAccess } from '../common/permissions';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -12,6 +13,7 @@ export class MessagingService {
     private readonly access: CampaignAccessService,
     private readonly realtime: MessagingGateway,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async list(userId: string) {
@@ -30,13 +32,17 @@ export class MessagingService {
     const brandIds = new Set<string>();
     for (const membership of user.memberships) {
       if (!hasOrgWideBrandAccess(membership.role)) continue;
-      for (const brand of membership.organisation.brands) brandIds.add(brand.id);
+      for (const brand of membership.organisation.brands)
+        brandIds.add(brand.id);
     }
-    for (const membership of user.brandMemberships) brandIds.add(membership.brandId);
+    for (const membership of user.brandMemberships)
+      brandIds.add(membership.brandId);
 
     const orFilters: object[] = [];
     if (user.creatorProfile) {
-      orFilters.push({ application: { creatorProfileId: user.creatorProfile.id } });
+      orFilters.push({
+        application: { creatorProfileId: user.creatorProfile.id },
+      });
       orFilters.push({
         campaign: {
           participants: { some: { creatorProfileId: user.creatorProfile.id } },
@@ -45,7 +51,9 @@ export class MessagingService {
       orFilters.push({ creatorProfileId: user.creatorProfile.id });
     }
     if (brandIds.size) {
-      orFilters.push({ application: { brief: { brandId: { in: [...brandIds] } } } });
+      orFilters.push({
+        application: { brief: { brandId: { in: [...brandIds] } } },
+      });
       orFilters.push({ campaign: { brandId: { in: [...brandIds] } } });
       orFilters.push({ brandId: { in: [...brandIds] } });
     }
@@ -76,12 +84,14 @@ export class MessagingService {
       take: 40,
     });
 
-    const conversationIds = conversations.map((conversation) => conversation.id);
+    const conversationIds = conversations.map(
+      (conversation) => conversation.id,
+    );
 
     const unreadGroups = conversationIds.length
       ? await this.prisma.message.groupBy({
           by: ['conversationId'],
-         where: {
+          where: {
             conversationId: { in: conversationIds },
             isSystem: false,
             readAt: null,
@@ -95,10 +105,7 @@ export class MessagingService {
       : [];
 
     const unreadCountByConversation = new Map(
-      unreadGroups.map((group) => [
-        group.conversationId,
-        group._count._all,
-      ]),
+      unreadGroups.map((group) => [group.conversationId, group._count._all]),
     );
 
     return conversations
@@ -113,96 +120,96 @@ export class MessagingService {
         title: this.title(conversation),
         unreadCount: unreadCountByConversation.get(conversation.id) ?? 0,
         lastMessage: conversation.messages[0]
-        ? {
-            body: conversation.messages[0].body,
-            createdAt: conversation.messages[0].createdAt,
-            isSystem: conversation.messages[0].isSystem,
-            senderUserId: conversation.messages[0].senderUserId,
-            readAt: conversation.messages[0].readAt,
-          }
-        : null,
+          ? {
+              body: conversation.messages[0].body,
+              createdAt: conversation.messages[0].createdAt,
+              isSystem: conversation.messages[0].isSystem,
+              senderUserId: conversation.messages[0].senderUserId,
+              readAt: conversation.messages[0].readAt,
+            }
+          : null,
       }));
   }
 
   async unreadCount(userId: string) {
-  const user = await this.prisma.user.findUnique({
-    where: { id: userId },
-    include: {
-      creatorProfile: true,
-      memberships: {
-        include: { organisation: { include: { brands: true } } },
-      },
-      brandMemberships: true,
-    },
-  });
-
-  if (!user) return 0;
-
-  const brandIds = new Set<string>();
-
-  for (const membership of user.memberships) {
-    if (!hasOrgWideBrandAccess(membership.role)) continue;
-
-    for (const brand of membership.organisation.brands) {
-      brandIds.add(brand.id);
-    }
-  }
-
-  for (const membership of user.brandMemberships) {
-    brandIds.add(membership.brandId);
-  }
-
-  const orFilters: object[] = [];
-
-  if (user.creatorProfile) {
-    orFilters.push({
-      application: { creatorProfileId: user.creatorProfile.id },
-    });
-    orFilters.push({
-      campaign: {
-        participants: {
-          some: { creatorProfileId: user.creatorProfile.id },
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        creatorProfile: true,
+        memberships: {
+          include: { organisation: { include: { brands: true } } },
         },
+        brandMemberships: true,
       },
     });
-    orFilters.push({
-      creatorProfileId: user.creatorProfile.id,
-    });
-  }
 
-  if (brandIds.size) {
-    orFilters.push({
-      application: { brief: { brandId: { in: [...brandIds] } } },
-    });
-    orFilters.push({
-      campaign: { brandId: { in: [...brandIds] } },
-    });
-    orFilters.push({
-      brandId: { in: [...brandIds] },
-    });
-  }
+    if (!user) return 0;
 
-  const conversations = await this.prisma.conversation.findMany({
-    where: { OR: orFilters.length ? orFilters : [{ id: 'none' }] },
-    select: { id: true },
-  });
+    const brandIds = new Set<string>();
 
-  if (!conversations.length) return 0;
+    for (const membership of user.memberships) {
+      if (!hasOrgWideBrandAccess(membership.role)) continue;
 
-  return this.prisma.message.count({
-    where: {
-      conversationId: {
-        in: conversations.map((conversation) => conversation.id),
+      for (const brand of membership.organisation.brands) {
+        brandIds.add(brand.id);
+      }
+    }
+
+    for (const membership of user.brandMemberships) {
+      brandIds.add(membership.brandId);
+    }
+
+    const orFilters: object[] = [];
+
+    if (user.creatorProfile) {
+      orFilters.push({
+        application: { creatorProfileId: user.creatorProfile.id },
+      });
+      orFilters.push({
+        campaign: {
+          participants: {
+            some: { creatorProfileId: user.creatorProfile.id },
+          },
+        },
+      });
+      orFilters.push({
+        creatorProfileId: user.creatorProfile.id,
+      });
+    }
+
+    if (brandIds.size) {
+      orFilters.push({
+        application: { brief: { brandId: { in: [...brandIds] } } },
+      });
+      orFilters.push({
+        campaign: { brandId: { in: [...brandIds] } },
+      });
+      orFilters.push({
+        brandId: { in: [...brandIds] },
+      });
+    }
+
+    const conversations = await this.prisma.conversation.findMany({
+      where: { OR: orFilters.length ? orFilters : [{ id: 'none' }] },
+      select: { id: true },
+    });
+
+    if (!conversations.length) return 0;
+
+    return this.prisma.message.count({
+      where: {
+        conversationId: {
+          in: conversations.map((conversation) => conversation.id),
+        },
+        isSystem: false,
+        readAt: null,
+        AND: [
+          { senderUserId: { not: null } },
+          { senderUserId: { not: userId } },
+        ],
       },
-      isSystem: false,
-      readAt: null,
-      AND: [
-        { senderUserId: { not: null } },
-        { senderUserId: { not: userId } },
-      ],
-    },
-  });
-}
+    });
+  }
 
   async get(userId: string, conversationId: string) {
     await this.access.requireConversationAccess(conversationId, userId);
@@ -295,10 +302,16 @@ export class MessagingService {
     await this.access.requireConversationAccess(conversationId, userId);
     const body = bodyRaw.trim();
     if (!body || body.length > 5000) {
-      throw new BadRequestException('Message must be between 1 and 5,000 characters.');
+      throw new BadRequestException(
+        'Message must be between 1 and 5,000 characters.',
+      );
     }
     const message = await this.prisma.message.create({
       data: { conversationId, senderUserId: userId, body },
+    });
+    this.posthog?.capture(userId, 'message_sent', {
+      conversation_id: conversationId,
+      length: body.length,
     });
 
     const conversation = await this.prisma.conversation.findUnique({
@@ -344,7 +357,7 @@ export class MessagingService {
         targetId: message.id,
       },
     });
-        this.realtime.emitMessage(
+    this.realtime.emitMessage(
       {
         conversationId,
         message: {
@@ -363,15 +376,18 @@ export class MessagingService {
       const senderCreator =
         conversation.application?.creator.userId === userId
           ? conversation.application.creator
-          : conversation.campaign?.participants.find((row) => row.creator.userId === userId)
-              ?.creator;
+          : conversation.campaign?.participants.find(
+              (row) => row.creator.userId === userId,
+            )?.creator;
       const brandName =
-        conversation.application?.brief.brand.name ?? conversation.campaign?.brand.name;
+        conversation.application?.brief.brand.name ??
+        conversation.campaign?.brand.name;
       await this.notifications.notifyNewMessage({
         messageId: message.id,
         conversationId,
         recipientIds,
-        senderName: senderCreator?.displayName ?? brandName ?? 'your Woosh contact',
+        senderName:
+          senderCreator?.displayName ?? brandName ?? 'your Woosh contact',
         contextTitle: this.title(conversation),
       });
     }

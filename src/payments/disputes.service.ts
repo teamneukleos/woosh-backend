@@ -1,7 +1,16 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { PosthogService } from '../posthog/posthog.service';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import type { DisputeCategory, DisputeResolutionType } from '@prisma/client';
 import { obligationBrandTotal } from '../common/fees';
-import { canTransitionObligation, disputeWindowOpen } from '../common/payments-policy';
+import {
+  canTransitionObligation,
+  disputeWindowOpen,
+} from '../common/payments-policy';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -24,6 +33,7 @@ export class DisputesService {
     private readonly workspace: WorkspaceService,
     private readonly payouts: PayoutService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async open(input: {
@@ -41,7 +51,10 @@ export class DisputesService {
     if (!['APPROVED', 'FAILED'].includes(obligation.status)) {
       throw new BadRequestException('This payment cannot be disputed.');
     }
-    if (input.category !== 'PAYOUT_DELAY' && !disputeWindowOpen(obligation.availableAt)) {
+    if (
+      input.category !== 'PAYOUT_DELAY' &&
+      !disputeWindowOpen(obligation.availableAt)
+    ) {
       throw new BadRequestException('The 72-hour dispute window has closed.');
     }
     const existing = obligation.disputes.find((row) =>
@@ -88,9 +101,25 @@ export class DisputesService {
     const creatorUserId = obligation.participant.creator.userId;
     const recipients = new Set([
       creatorUserId,
-      ...(await this.notifications.brandRecipients(obligation.participant.campaign.brandId)),
+      ...(await this.notifications.brandRecipients(
+        obligation.participant.campaign.brandId,
+      )),
     ]);
     recipients.delete(input.actorUserId);
+    const brandId = obligation.participant.campaign.brandId;
+    this.posthog?.capture(
+      input.actorUserId,
+      'dispute_opened',
+      {
+        dispute_id: dispute.id,
+        obligation_id: obligation.id,
+        campaign_id: obligation.participant.campaign.id,
+        brand_id: brandId,
+        category: input.category,
+        raised_by: input.actorUserId === creatorUserId ? 'creator' : 'brand',
+      },
+      { groups: { brand: brandId } },
+    );
     await this.notifications.createForUsers(recipients, {
       type: 'payment.dispute.opened',
       title: 'Payment dispute opened',
@@ -113,7 +142,9 @@ export class DisputesService {
                 ? [
                     {
                       obligation: {
-                        participant: { creatorProfileId: actor.creatorProfileId },
+                        participant: {
+                          creatorProfileId: actor.creatorProfileId,
+                        },
                       },
                     },
                   ]
@@ -135,7 +166,10 @@ export class DisputesService {
         obligation: {
           include: {
             participant: {
-              include: { creator: true, campaign: { include: { brand: true } } },
+              include: {
+                creator: true,
+                campaign: { include: { brand: true } },
+              },
             },
           },
         },
@@ -168,7 +202,9 @@ export class DisputesService {
             name: row.obligation.participant.campaign.brand.name,
           },
         },
-        creator: { displayName: row.obligation.participant.creator.displayName },
+        creator: {
+          displayName: row.obligation.participant.creator.displayName,
+        },
       },
     }));
   }
@@ -198,7 +234,8 @@ export class DisputesService {
     if (!dispute || !['OPEN', 'UNDER_REVIEW'].includes(dispute.status)) {
       throw new NotFoundException('Open dispute not found.');
     }
-    const nextStatus = input.resolutionType === 'RELEASE_PAYOUT' ? 'APPROVED' : 'REVERSED';
+    const nextStatus =
+      input.resolutionType === 'RELEASE_PAYOUT' ? 'APPROVED' : 'REVERSED';
     assertTransition(dispute.obligation.status, nextStatus);
     if (nextStatus === 'REVERSED') {
       // Never refund the brand while any transfer for this payment could still land or has landed.
@@ -216,7 +253,9 @@ export class DisputesService {
         },
       });
       if (resolved.count !== 1) {
-        throw new BadRequestException('This dispute has already been resolved.');
+        throw new BadRequestException(
+          'This dispute has already been resolved.',
+        );
       }
       const moved = await tx.paymentObligation.updateMany({
         where: { id: dispute.obligationId, status: 'DISPUTED' },
@@ -230,7 +269,9 @@ export class DisputesService {
               },
       });
       if (moved.count !== 1) {
-        throw new BadRequestException('Payment changed while resolving the dispute; refresh and try again.');
+        throw new BadRequestException(
+          'Payment changed while resolving the dispute; refresh and try again.',
+        );
       }
       if (nextStatus === 'REVERSED') {
         // Compensation + commission go back to the brand; the commission is not earned.
@@ -284,11 +325,33 @@ export class DisputesService {
       userId: dispute.obligation.participant.creator.userId,
       dedupeKey: `dispute-resolved:${dispute.id}`,
     });
-    await this.notifications.notifyBrand(dispute.obligation.participant.campaign.brandId, {
-      ...resolvedFor,
-      dedupePrefix: `dispute-resolved:${dispute.id}:brand`,
-      excludeUserId: dispute.obligation.participant.creator.userId,
-    });
+    await this.notifications.notifyBrand(
+      dispute.obligation.participant.campaign.brandId,
+      {
+        ...resolvedFor,
+        dedupePrefix: `dispute-resolved:${dispute.id}:brand`,
+        excludeUserId: dispute.obligation.participant.creator.userId,
+      },
+    );
+    const disputeBrandId = dispute.obligation.participant.campaign.brandId;
+    // Attributed to whoever raised it, so it pairs with their dispute_opened.
+    this.posthog?.capture(
+      dispute.raisedById,
+      'dispute_resolved',
+      {
+        dispute_id: dispute.id,
+        obligation_id: dispute.obligationId,
+        campaign_id: dispute.campaignId,
+        brand_id: disputeBrandId,
+        category: dispute.category,
+        resolution_type: input.resolutionType,
+        hours_to_resolve: Math.round(
+          (Date.now() - dispute.createdAt.getTime()) / 36e5,
+        ),
+        resolved_by: input.actorUserId,
+      },
+      { groups: { brand: disputeBrandId } },
+    );
     return this.prisma.dispute.findUniqueOrThrow({ where: { id: dispute.id } });
   }
 }

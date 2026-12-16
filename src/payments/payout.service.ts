@@ -1,9 +1,11 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { asNumber, obligationBrandTotal } from '../common/fees';
@@ -33,7 +35,13 @@ type PayoutOutcome = 'processing' | 'paid' | 'failed';
 
 type TransferProbe = {
   state: 'paid' | 'pending' | 'failed' | 'reversed' | 'absent' | 'unknown';
-  record?: { reference: string; status: string; amount: number; currency: string; reason?: string };
+  record?: {
+    reference: string;
+    status: string;
+    amount: number;
+    currency: string;
+    reason?: string;
+  };
 };
 
 /**
@@ -52,7 +60,9 @@ type PayoutAttemptMeta = {
   recoveryAuthorized?: { by: string; at: string; reason: string };
 };
 
-function attemptMeta(attempt: { metadata: Prisma.JsonValue } | null | undefined) {
+function attemptMeta(
+  attempt: { metadata: Prisma.JsonValue } | null | undefined,
+) {
   const meta = attempt?.metadata;
   return meta && typeof meta === 'object' && !Array.isArray(meta)
     ? (meta as PayoutAttemptMeta)
@@ -138,7 +148,8 @@ function formatLagos(value: Date) {
 
 /** Remaining hold, rounded up so it never understates the wait. */
 function remainingText(ms: number) {
-  const plural = (n: number, unit: string) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  const plural = (n: number, unit: string) =>
+    `${n} ${unit}${n === 1 ? '' : 's'}`;
   const totalMinutes = Math.max(1, Math.ceil(ms / 60_000));
   if (totalMinutes < 60) return plural(totalMinutes, 'minute');
   if (totalMinutes < 24 * 60) {
@@ -151,7 +162,9 @@ function remainingText(ms: number) {
   const totalHours = Math.ceil(totalMinutes / 60);
   const days = Math.floor(totalHours / 24);
   const hours = totalHours % 24;
-  return hours ? `${plural(days, 'day')} ${plural(hours, 'hour')}` : plural(days, 'day');
+  return hours
+    ? `${plural(days, 'day')} ${plural(hours, 'hour')}`
+    : plural(days, 'day');
 }
 
 /** Refusal for a withdrawal inside the 72-hour hold: says exactly when it opens. */
@@ -172,7 +185,9 @@ function manualRecoveryRequired() {
 }
 
 function describeError(error: unknown) {
-  return error instanceof Error ? error.message.slice(0, 500) : 'Provider error';
+  return error instanceof Error
+    ? error.message.slice(0, 500)
+    : 'Provider error';
 }
 
 const OBLIGATION_INCLUDE = {
@@ -196,11 +211,22 @@ function requirePaymentConfig() {
   }
 }
 
-function assertTransition(from: Parameters<typeof canTransitionObligation>[0], to: Parameters<typeof canTransitionObligation>[1]) {
+function assertTransition(
+  from: Parameters<typeof canTransitionObligation>[0],
+  to: Parameters<typeof canTransitionObligation>[1],
+) {
   if (!canTransitionObligation(from, to)) {
     throw new BadRequestException(`Payment cannot move from ${from} to ${to}.`);
   }
 }
+
+/** Notification type → PostHog event for the payout lifecycle. */
+const PAYOUT_EVENTS: Record<string, string> = {
+  'payment.payout.initiated': 'payout_initiated',
+  'payment.paid': 'payout_completed',
+  'payment.failed': 'payout_failed',
+  'payment.reversed': 'payout_reversed',
+};
 
 @Injectable()
 export class PayoutService {
@@ -208,6 +234,7 @@ export class PayoutService {
     private readonly prisma: PrismaService,
     private readonly workspace: WorkspaceService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async requireObligationAccess(obligationId: string, userId: string) {
@@ -311,7 +338,11 @@ export class PayoutService {
     /** The authenticated creator. Only the creator who owns the payment can withdraw it. */
     creatorProfileId: string;
     now?: Date;
-  }): Promise<{ mode: 'paystack' | 'test'; status: PayoutOutcome; reference?: string }> {
+  }): Promise<{
+    mode: 'paystack' | 'test';
+    status: PayoutOutcome;
+    reference?: string;
+  }> {
     requirePaymentConfig();
     const obligation = await this.prisma.paymentObligation.findUnique({
       where: { id: input.obligationId },
@@ -336,23 +367,34 @@ export class PayoutService {
     if (obligation.status === 'PROCESSING') {
       // A withdrawal is already with Paystack. Never start another; if it has been waiting
       // a while, ask Paystack for this exact reference so the outcome can settle.
-      if (obligation.processingAt && obligation.processingAt < staleBefore(now)) {
+      if (
+        obligation.processingAt &&
+        obligation.processingAt < staleBefore(now)
+      ) {
         await this.reconcileOne(obligation.id, now);
         const settled = await this.prisma.paymentObligation.findUniqueOrThrow({
           where: { id: obligation.id },
           select: { status: true },
         });
-        if (settled.status === 'PAID') return { mode: 'paystack', status: 'paid' };
-        if (settled.status === 'FAILED') return { mode: 'paystack', status: 'failed' };
+        if (settled.status === 'PAID')
+          return { mode: 'paystack', status: 'paid' };
+        if (settled.status === 'FAILED')
+          return { mode: 'paystack', status: 'failed' };
       }
       const active = await this.latestAttempt(obligation.id, 'PENDING');
-      return { mode: 'paystack', status: 'processing', reference: active?.providerReference ?? undefined };
+      return {
+        mode: 'paystack',
+        status: 'processing',
+        reference: active?.providerReference ?? undefined,
+      };
     }
     if (obligation.status === 'PAID') {
       return { mode: 'paystack', status: 'paid' };
     }
     if (!['APPROVED', 'FAILED'].includes(obligation.status)) {
-      throw new BadRequestException(`Cannot payout from status ${obligation.status}.`);
+      throw new BadRequestException(
+        `Cannot payout from status ${obligation.status}.`,
+      );
     }
     if (!obligation.availableAt) {
       throw new BadRequestException({
@@ -362,9 +404,13 @@ export class PayoutService {
         availableAt: null,
       });
     }
-    if (obligation.availableAt > now) throw payoutOnHold(obligation.availableAt, now);
+    if (obligation.availableAt > now)
+      throw payoutOnHold(obligation.availableAt, now);
     const openDisputes = await this.prisma.dispute.count({
-      where: { obligationId: obligation.id, status: { in: ['OPEN', 'UNDER_REVIEW'] } },
+      where: {
+        obligationId: obligation.id,
+        status: { in: ['OPEN', 'UNDER_REVIEW'] },
+      },
     });
     if (openDisputes) {
       throw new BadRequestException('Payout is frozen by an open dispute.');
@@ -396,19 +442,30 @@ export class PayoutService {
     if (live) {
       // An earlier attempt may still land (or already has). Never send a new one until it is settled.
       const earlier = await this.prisma.ledgerTransaction.findMany({
-        where: { obligationId: obligation.id, type: 'PAYOUT', status: { in: ['PENDING', 'FAILED'] } },
+        where: {
+          obligationId: obligation.id,
+          type: 'PAYOUT',
+          status: { in: ['PENDING', 'FAILED'] },
+        },
         orderBy: { createdAt: 'desc' },
       });
       for (const attempt of earlier) {
         if (!attempt.providerReference) continue;
         const probe = await this.probeTransfer(attempt.providerReference);
         if (probe.state === 'absent') {
-          reusable ??= { id: attempt.id, providerReference: attempt.providerReference };
+          reusable ??= {
+            id: attempt.id,
+            providerReference: attempt.providerReference,
+          };
           continue;
         }
         if (probe.state === 'paid') {
           await this.settleAttempt(attempt.providerReference, probe);
-          return { mode: 'paystack', status: 'paid', reference: attempt.providerReference };
+          return {
+            mode: 'paystack',
+            status: 'paid',
+            reference: attempt.providerReference,
+          };
         }
         if (probe.state === 'failed' || probe.state === 'reversed') {
           // The admin-authorised attempt is expected to read as failed; anything else stops here.
@@ -420,16 +477,29 @@ export class PayoutService {
           await this.prisma.$transaction(async (tx) => {
             const claimed = await tx.paymentObligation.updateMany({
               where: { id: obligation.id, status: obligation.status },
-              data: { status: 'PROCESSING', processingAt: new Date(), failedAt: null, failureReason: null },
+              data: {
+                status: 'PROCESSING',
+                processingAt: new Date(),
+                failedAt: null,
+                failureReason: null,
+              },
             });
             if (claimed.count === 1) {
               await tx.ledgerTransaction.update({
                 where: { id: attempt.id },
-                data: { status: 'PENDING', failureReason: null, completedAt: null },
+                data: {
+                  status: 'PENDING',
+                  failureReason: null,
+                  completedAt: null,
+                },
               });
             }
           });
-          return { mode: 'paystack', status: 'processing', reference: attempt.providerReference };
+          return {
+            mode: 'paystack',
+            status: 'processing',
+            reference: attempt.providerReference,
+          };
         }
       }
     }
@@ -439,7 +509,12 @@ export class PayoutService {
     const attempt = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.paymentObligation.updateMany({
         where: { id: obligation.id, status: obligation.status },
-        data: { status: 'PROCESSING', processingAt: new Date(), failedAt: null, failureReason: null },
+        data: {
+          status: 'PROCESSING',
+          processingAt: new Date(),
+          failedAt: null,
+          failureReason: null,
+        },
       });
       if (claimed.count !== 1) return null;
       if (reusable) {
@@ -449,9 +524,13 @@ export class PayoutService {
           data: { status: 'PENDING', failureReason: null, completedAt: null },
         });
         if (reopened.count !== 1) {
-          throw new BadRequestException('Payout changed while retrying; refresh and try again.');
+          throw new BadRequestException(
+            'Payout changed while retrying; refresh and try again.',
+          );
         }
-        return tx.ledgerTransaction.findUniqueOrThrow({ where: { id: reusable.id } });
+        return tx.ledgerTransaction.findUniqueOrThrow({
+          where: { id: reusable.id },
+        });
       }
       const previous = await tx.ledgerTransaction.count({
         where: { obligationId: obligation.id, type: 'PAYOUT' },
@@ -463,7 +542,11 @@ export class PayoutService {
           where: { obligationId: obligation.id, type: 'PAYOUT' },
           orderBy: { createdAt: 'desc' },
         });
-        if (!recovery || current?.id !== recovery.id || !isAuthorizedRecovery(current)) {
+        if (
+          !recovery ||
+          current?.id !== recovery.id ||
+          !isAuthorizedRecovery(current)
+        ) {
           throw manualRecoveryRequired();
         }
       }
@@ -488,7 +571,11 @@ export class PayoutService {
     });
     if (!attempt) {
       const active = await this.latestAttempt(obligation.id, 'PENDING');
-      return { mode: 'paystack', status: 'processing', reference: active?.providerReference ?? undefined };
+      return {
+        mode: 'paystack',
+        status: 'processing',
+        reference: active?.providerReference ?? undefined,
+      };
     }
     const reference = attempt.providerReference!;
 
@@ -524,10 +611,15 @@ export class PayoutService {
       if (!isDefinitiveRejection(error)) {
         // We cannot tell whether Paystack created the transfer. Leave it PROCESSING;
         // reconcileProcessing verifies this exact reference before anything else happens.
-        await this.auditPayout(actorUserId, obligation.id, 'payment.payout.ambiguous', {
-          reference,
-          error: describeError(error),
-        });
+        await this.auditPayout(
+          actorUserId,
+          obligation.id,
+          'payment.payout.ambiguous',
+          {
+            reference,
+            error: describeError(error),
+          },
+        );
         return { mode: 'paystack', status: 'processing', reference };
       }
       const probe = await this.probeTransfer(reference);
@@ -536,23 +628,44 @@ export class PayoutService {
         await this.prisma.$transaction(async (tx) => {
           await tx.ledgerTransaction.updateMany({
             where: { id: attempt.id, status: 'PENDING' },
-            data: { status: 'FAILED', failureReason: reason, completedAt: new Date() },
+            data: {
+              status: 'FAILED',
+              failureReason: reason,
+              completedAt: new Date(),
+            },
           });
           await tx.paymentObligation.updateMany({
             where: { id: obligation.id, status: 'PROCESSING' },
-            data: { status: 'FAILED', failedAt: new Date(), failureReason: reason },
+            data: {
+              status: 'FAILED',
+              failedAt: new Date(),
+              failureReason: reason,
+            },
           });
         });
         throw new BadRequestException(reason);
       }
-      if (probe.state === 'paid' || probe.state === 'failed' || probe.state === 'reversed') {
+      if (
+        probe.state === 'paid' ||
+        probe.state === 'failed' ||
+        probe.state === 'reversed'
+      ) {
         await this.settleAttempt(reference, probe);
-        return { mode: 'paystack', status: probe.state === 'paid' ? 'paid' : 'failed', reference };
+        return {
+          mode: 'paystack',
+          status: probe.state === 'paid' ? 'paid' : 'failed',
+          reference,
+        };
       }
       return { mode: 'paystack', status: 'processing', reference };
     }
 
-    await this.auditPayout(actorUserId, obligation.id, 'payment.payout.initiated', { reference });
+    await this.auditPayout(
+      actorUserId,
+      obligation.id,
+      'payment.payout.initiated',
+      { reference },
+    );
     await this.notifyParties(obligation.id, {
       type: 'payment.payout.initiated',
       title: 'Payout processing',
@@ -582,14 +695,20 @@ export class PayoutService {
         currency: input.currency,
       })
     ) {
-      throw new BadRequestException('Transfer webhook amount or currency mismatch.');
+      throw new BadRequestException(
+        'Transfer webhook amount or currency mismatch.',
+      );
     }
     const obligation = await this.prisma.paymentObligation.findUniqueOrThrow({
       where: { id: obligationId },
     });
 
     if (input.reversed && obligation.status === 'PAID') {
-      await this.recordReversalAfterPaid(tx, input.reference, input.failureReason);
+      await this.recordReversalAfterPaid(
+        tx,
+        input.reference,
+        input.failureReason,
+      );
       return tx;
     }
 
@@ -598,7 +717,8 @@ export class PayoutService {
       if (obligation.status === nextStatus) {
         // Already FAILED (e.g. Paystack had no record earlier). Paystack now confirms the
         // failure: record it on the attempt so retries stop and admin recovery is possible.
-        if (!input.reversed) await this.markConfirmedFailure(tx, input.failureReason);
+        if (!input.reversed)
+          await this.markConfirmedFailure(tx, input.failureReason);
         return tx;
       }
       assertTransition(obligation.status, nextStatus);
@@ -668,7 +788,9 @@ export class PayoutService {
         await this.notifyParties(obligationId, {
           type: input.reversed ? 'payment.reversed' : 'payment.failed',
           title: input.reversed ? 'Payout reversed' : 'Payout failed',
-          body: input.failureReason || 'The payout provider could not complete this transfer.',
+          body:
+            input.failureReason ||
+            'The payout provider could not complete this transfer.',
         });
       }
       return tx;
@@ -680,7 +802,11 @@ export class PayoutService {
     const settled = await this.prisma.$transaction(async (db) => {
       const claimed = await db.ledgerTransaction.updateMany({
         where: { id: tx.id, status: { not: 'SUCCEEDED' } },
-        data: { status: 'SUCCEEDED', completedAt: new Date(), failureReason: null },
+        data: {
+          status: 'SUCCEEDED',
+          completedAt: new Date(),
+          failureReason: null,
+        },
       });
       if (claimed.count !== 1) return false;
       await db.paymentObligation.update({
@@ -728,7 +854,11 @@ export class PayoutService {
    * (authorizeRecoveryAttempt) or a dispute resolution that refunds the brand.
    */
   private async recordReversalAfterPaid(
-    attempt: { id: string; obligationId: string | null; metadata: Prisma.JsonValue },
+    attempt: {
+      id: string;
+      obligationId: string | null;
+      metadata: Prisma.JsonValue;
+    },
     reference: string,
     reason?: string,
   ) {
@@ -761,7 +891,9 @@ export class PayoutService {
         },
       });
       if (moved.count !== 1) {
-        throw new BadRequestException('Payment changed while recording the reversal.');
+        throw new BadRequestException(
+          'Payment changed while recording the reversal.',
+        );
       }
       // The creator was not paid after all: the commission is no longer earned (but nothing
       // has been refunded to the brand either).
@@ -788,7 +920,6 @@ export class PayoutService {
       });
     }
   }
-
 
   /**
    * Settles PROCESSING payouts that have had time to land. Uses each attempt's own reference;
@@ -822,7 +953,9 @@ export class PayoutService {
       },
     });
     if (!obligation || obligation.status !== 'PROCESSING') return;
-    const attempts = obligation.transactions.filter((row) => row.providerReference);
+    const attempts = obligation.transactions.filter(
+      (row) => row.providerReference,
+    );
     if (!attempts.length) {
       // Claimed but no attempt was ever written (same transaction), so nothing reached Paystack.
       await this.prisma.paymentObligation.updateMany({
@@ -886,7 +1019,8 @@ export class PayoutService {
     } catch (error) {
       if (
         error instanceof PaystackError &&
-        (error.status === 404 || (error.status === 400 && /not found/i.test(error.message)))
+        (error.status === 404 ||
+          (error.status === 400 && /not found/i.test(error.message)))
       ) {
         return { state: 'absent' };
       }
@@ -900,7 +1034,8 @@ export class PayoutService {
       reference,
       success: probe.state === 'paid',
       reversed: probe.state === 'reversed',
-      failureReason: probe.state === 'paid' ? undefined : probe.record.reason || probe.state,
+      failureReason:
+        probe.state === 'paid' ? undefined : probe.record.reason || probe.state,
       amountKobo: probe.record.amount,
       currency: probe.record.currency,
     });
@@ -913,7 +1048,13 @@ export class PayoutService {
     after: Prisma.InputJsonValue,
   ) {
     await this.prisma.auditEvent.create({
-      data: { actorId, action, targetType: 'PaymentObligation', targetId: obligationId, after },
+      data: {
+        actorId,
+        action,
+        targetType: 'PaymentObligation',
+        targetId: obligationId,
+        after,
+      },
     });
   }
 
@@ -931,7 +1072,9 @@ export class PayoutService {
     await this.workspace.requirePlatformAdmin(input.adminUserId);
     const reason = input.reason?.trim() ?? '';
     if (reason.length < 10) {
-      throw new BadRequestException('Give a reason for the recovery (at least 10 characters).');
+      throw new BadRequestException(
+        'Give a reason for the recovery (at least 10 characters).',
+      );
     }
     const obligation = await this.prisma.paymentObligation.findUnique({
       where: { id: input.obligationId },
@@ -973,7 +1116,9 @@ export class PayoutService {
         ? await db.ledgerTransaction.findUnique({ where: { id: latest!.id } })
         : null;
       if (!needsManualRecovery(current)) {
-        throw new BadRequestException('This payout recovery has already been authorised.');
+        throw new BadRequestException(
+          'This payout recovery has already been authorised.',
+        );
       }
       await db.ledgerTransaction.update({
         where: { id: latest!.id },
@@ -998,7 +1143,11 @@ export class PayoutService {
         },
       });
     });
-    return { obligationId: obligation.id, failedReference: reference, authorizedAt };
+    return {
+      obligationId: obligation.id,
+      failedReference: reference,
+      authorizedAt,
+    };
   }
 
   /**
@@ -1010,14 +1159,19 @@ export class PayoutService {
     const attempts = await this.prisma.ledgerTransaction.findMany({
       where: { obligationId, type: 'PAYOUT' },
     });
-    if (attempts.some((row) => row.status === 'PENDING' || row.status === 'SUCCEEDED')) {
+    if (
+      attempts.some(
+        (row) => row.status === 'PENDING' || row.status === 'SUCCEEDED',
+      )
+    ) {
       throw new BadRequestException(
         'A payout for this payment is in progress or has been paid; refunding the brand now could pay twice. Settle the payout first.',
       );
     }
     if (!paystackConfigured()) return;
     for (const attempt of attempts) {
-      if (attempt.provider !== 'paystack' || !attempt.providerReference) continue;
+      if (attempt.provider !== 'paystack' || !attempt.providerReference)
+        continue;
       const probe = await this.probeTransfer(attempt.providerReference);
       if (!['failed', 'reversed', 'absent'].includes(probe.state)) {
         throw new BadRequestException(
@@ -1029,7 +1183,9 @@ export class PayoutService {
 
   async openReleaseWindow(obligationId: string, actorUserId: string) {
     if (process.env.NODE_ENV === 'production') {
-      throw new ForbiddenException('Cannot skip the 72-hour window in production.');
+      throw new ForbiddenException(
+        'Cannot skip the 72-hour window in production.',
+      );
     }
     await this.workspace.requirePlatformAdmin(actorUserId);
     const obligation = await this.prisma.paymentObligation.findUnique({
@@ -1037,7 +1193,9 @@ export class PayoutService {
     });
     if (!obligation) throw new NotFoundException('Payment not found.');
     if (!['APPROVED', 'FAILED'].includes(obligation.status)) {
-      throw new BadRequestException(`Cannot open the window from ${obligation.status}.`);
+      throw new BadRequestException(
+        `Cannot open the window from ${obligation.status}.`,
+      );
     }
     return this.prisma.paymentObligation.update({
       where: { id: obligationId },
@@ -1099,7 +1257,11 @@ export class PayoutService {
     await this.prisma.$transaction(async (db) => {
       await db.ledgerTransaction.update({
         where: { id: input.attemptId },
-        data: { status: 'SUCCEEDED', completedAt: new Date(), metadata: { mode: 'test' } },
+        data: {
+          status: 'SUCCEEDED',
+          completedAt: new Date(),
+          metadata: { mode: 'test' },
+        },
       });
       await db.paymentObligation.update({
         where: { id: input.obligationId },
@@ -1108,17 +1270,73 @@ export class PayoutService {
       await earnCommission(db, input.obligationId);
     });
     await this.createBrandReceipt(input.obligationId);
-    await this.auditPayout(input.actorUserId, input.obligationId, 'payment.mark_paid', {
-      provider: 'test_mode',
-      transactionId: input.attemptId,
+    const paid = await this.prisma.paymentObligation.findUniqueOrThrow({
+      where: { id: input.obligationId },
+      include: { participant: { include: { creator: true, campaign: true } } },
     });
-    return { mode: 'test' as const, status: 'paid' as const, reference: input.reference };
+    this.trackPayout(paid, 'payout_completed', { mode: 'test' });
+    await this.auditPayout(
+      input.actorUserId,
+      input.obligationId,
+      'payment.mark_paid',
+      {
+        provider: 'test_mode',
+        transactionId: input.attemptId,
+      },
+    );
+    return {
+      mode: 'test' as const,
+      status: 'paid' as const,
+      reference: input.reference,
+    };
   }
 
   /**
    * Creator plus the users who can see the brand (never other brands' teammates in the
    * same organisation). Creators land on Earnings, brand users on Payments.
    */
+  /** Payout lifecycle for product analytics, attributed to the creator being paid. */
+  private trackPayout(
+    obligation: {
+      id: string;
+      netAmount: Prisma.Decimal;
+      grossAmount: Prisma.Decimal;
+      currency: string;
+      approvedAt: Date | null;
+      failureReason: string | null;
+      participant: {
+        campaignId: string;
+        creator: { userId: string };
+        campaign: { brandId: string };
+      };
+    },
+    event: string | undefined,
+    extra: Record<string, unknown> = {},
+  ) {
+    if (!event) return;
+    const brandId = obligation.participant.campaign.brandId;
+    this.posthog?.capture(
+      obligation.participant.creator.userId,
+      event,
+      {
+        obligation_id: obligation.id,
+        campaign_id: obligation.participant.campaignId,
+        brand_id: brandId,
+        net_amount: asNumber(obligation.netAmount) ?? 0,
+        gross_amount: asNumber(obligation.grossAmount) ?? 0,
+        currency: obligation.currency,
+        hours_since_approval: obligation.approvedAt
+          ? Math.round((Date.now() - obligation.approvedAt.getTime()) / 36e5)
+          : null,
+        ...(event === 'payout_failed' || event === 'payout_reversed'
+          ? { failure_reason: obligation.failureReason }
+          : {}),
+        ...extra,
+      },
+      { groups: { brand: brandId } },
+    );
+  }
+
   private async notifyParties(
     obligationId: string,
     input: { type: string; title: string; body: string },
@@ -1128,6 +1346,7 @@ export class PayoutService {
       include: { participant: { include: { creator: true, campaign: true } } },
     });
     const creatorUserId = obligation.participant.creator.userId;
+    this.trackPayout(obligation, PAYOUT_EVENTS[input.type]);
     const dedupe = (userId: string) =>
       `${input.type}:${obligationId}:${userId}:${obligation.status}`;
     await this.notifications.create({

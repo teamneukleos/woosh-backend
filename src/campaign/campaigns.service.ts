@@ -1,4 +1,10 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { PosthogService } from '../posthog/posthog.service';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { asNumber } from '../common/fees';
 import { reservedBreakdown } from '../payments/brand-breakdown';
 import { WorkspaceService } from '../organisation/workspace.service';
@@ -11,6 +17,7 @@ export class CampaignsService {
     private readonly prisma: PrismaService,
     private readonly workspace: WorkspaceService,
     private readonly access: CampaignAccessService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async list(userId: string) {
@@ -23,7 +30,9 @@ export class CampaignsService {
         include: {
           brand: { select: { id: true, name: true } },
           deliverables: {
-            where: { participant: { creatorProfileId: actor.creatorProfileId } },
+            where: {
+              participant: { creatorProfileId: actor.creatorProfileId },
+            },
           },
           participants: { where: { creatorProfileId: actor.creatorProfileId } },
         },
@@ -65,13 +74,20 @@ export class CampaignsService {
               : undefined,
           include: {
             participant: {
-              include: { creator: { select: { id: true, displayName: true, userId: true } } },
+              include: {
+                creator: {
+                  select: { id: true, displayName: true, userId: true },
+                },
+              },
             },
             submissions: { orderBy: { version: 'desc' } },
           },
         },
         participants: {
-          where: side === 'creator' && participant ? { id: participant.id } : undefined,
+          where:
+            side === 'creator' && participant
+              ? { id: participant.id }
+              : undefined,
           include: {
             creator: { select: { id: true, displayName: true } },
             // Brand side only: what this hire reserved from the brand wallet.
@@ -169,6 +185,9 @@ export class CampaignsService {
         targetType: 'CampaignParticipant',
         targetId: updated.id,
       },
+    });
+    this.posthog?.capture(userId, 'campaign_terms_accepted', {
+      campaign_id: campaignId,
     });
     return { ok: true, termsAcceptedAt: updated.termsAcceptedAt };
   }
