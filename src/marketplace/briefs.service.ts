@@ -1,9 +1,11 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   ApplicationStatus,
@@ -125,6 +127,7 @@ export class BriefsService {
     private readonly workspace: WorkspaceService,
     private readonly mail: MailService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
   @Cron(CronExpression.EVERY_MINUTE)
   async closeExpiredBriefs() {
@@ -144,9 +147,15 @@ export class BriefsService {
   async create(userId: string, input: CreateBriefDto, headerBrandId?: string) {
     const brandId = input.brandId || headerBrandId;
     if (!brandId) {
-      throw new BadRequestException('Select a brand first (brandId or X-Brand-Id).');
+      throw new BadRequestException(
+        'Select a brand first (brandId or X-Brand-Id).',
+      );
     }
-    await this.workspace.requireBrandPermission(userId, brandId, 'briefs.manage');
+    await this.workspace.requireBrandPermission(
+      userId,
+      brandId,
+      'briefs.manage',
+    );
     this.assertRates(input);
 
     const brief = await this.prisma.brief.create({
@@ -156,7 +165,8 @@ export class BriefsService {
         description: input.description,
         objective: input.objective,
         category: input.category,
-        distribution: (input.distribution as BriefDistribution) ?? BriefDistribution.OPEN,
+        distribution:
+          (input.distribution as BriefDistribution) ?? BriefDistribution.OPEN,
         rateMode: (input.rateMode as RateMode) ?? RateMode.FIXED_NON_NEGOTIABLE,
         rateAmount: input.rateAmount,
         rateMin: input.rateMin,
@@ -175,6 +185,18 @@ export class BriefsService {
       },
     });
     await this.audit(userId, 'brief.create', 'Brief', brief.id);
+    this.posthog?.capture(
+      userId,
+      'brief_created',
+      {
+        brief_id: brief.id,
+        brand_id: brief.brandId,
+        rate_mode: brief.rateMode,
+        currency: brief.currency,
+        channels: brief.channels,
+      },
+      { groups: { brand: brief.brandId } },
+    );
     return this.presentBrief(brief);
   }
 
@@ -359,12 +381,18 @@ export class BriefsService {
       include: { brand: { include: { organisation: true } } },
     });
     if (!brief) throw new NotFoundException('Brief not found.');
-    await this.workspace.requireBrandPermission(userId, brief.brandId, 'briefs.manage');
+    await this.workspace.requireBrandPermission(
+      userId,
+      brief.brandId,
+      'briefs.manage',
+    );
     if (
       brief.status !== BriefStatus.DRAFT &&
       brief.status !== BriefStatus.PENDING_MODERATION
     ) {
-      throw new BadRequestException('Brief cannot be published from the current status.');
+      throw new BadRequestException(
+        'Brief cannot be published from the current status.',
+      );
     }
     if (brief.applicationDeadline && brief.applicationDeadline <= new Date()) {
       // It would go live and be closed by the expiry job straight away.
@@ -406,14 +434,17 @@ export class BriefsService {
       isReplacement: Boolean(brief.duplicatedFromId),
     });
     const nextStatus =
-      path === 'auto_publish' ? BriefStatus.OPEN : BriefStatus.PENDING_MODERATION;
+      path === 'auto_publish'
+        ? BriefStatus.OPEN
+        : BriefStatus.PENDING_MODERATION;
 
     // Only the version that was checked: a concurrent draft edit makes this match nothing.
     const written = await this.prisma.brief.updateMany({
       where: { id: briefId, status: brief.status, updatedAt: brief.updatedAt },
       data: {
         status: nextStatus,
-        publishedAt: nextStatus === BriefStatus.OPEN ? new Date() : brief.publishedAt,
+        publishedAt:
+          nextStatus === BriefStatus.OPEN ? new Date() : brief.publishedAt,
       },
     });
     if (written.count !== 1) {
@@ -426,7 +457,9 @@ export class BriefsService {
     });
     await this.audit(
       userId,
-      nextStatus === BriefStatus.OPEN ? 'brief.publish' : 'brief.submit_moderation',
+      nextStatus === BriefStatus.OPEN
+        ? 'brief.publish'
+        : 'brief.submit_moderation',
       'Brief',
       briefId,
       {
@@ -437,6 +470,18 @@ export class BriefsService {
           ? { replacementFor: brief.duplicatedFromId }
           : {}),
       },
+    );
+    this.posthog?.capture(
+      userId,
+      'brief_published',
+      {
+        brief_id: briefId,
+        brand_id: brief.brandId,
+        status: nextStatus,
+        moderation_path: path,
+        is_replacement: Boolean(brief.duplicatedFromId),
+      },
+      { groups: { brand: brief.brandId } },
     );
     return {
       ...this.presentBrief(updated),
@@ -454,7 +499,9 @@ export class BriefsService {
     if (!brandId) {
       const actor = await this.workspace.getWorkActor(userId);
       if (!actor.isPlatformAdmin) {
-        throw new BadRequestException('Select a brand first (brandId or X-Brand-Id).');
+        throw new BadRequestException(
+          'Select a brand first (brandId or X-Brand-Id).',
+        );
       }
       const briefs = await this.prisma.brief.findMany({
         include: {
@@ -488,7 +535,9 @@ export class BriefsService {
 
   async listActiveApplications(userId: string, brandId?: string) {
     if (!brandId) {
-      throw new BadRequestException('Select a brand first (brandId or X-Brand-Id).');
+      throw new BadRequestException(
+        'Select a brand first (brandId or X-Brand-Id).',
+      );
     }
     await this.workspace.requireBrandAccess(userId, brandId);
     const applications = await this.prisma.application.findMany({
@@ -562,7 +611,10 @@ export class BriefsService {
         distribution: true,
         replacedById: true,
         invitations: actor.creatorProfileId
-          ? { where: { creatorProfileId: actor.creatorProfileId }, select: { id: true } }
+          ? {
+              where: { creatorProfileId: actor.creatorProfileId },
+              select: { id: true },
+            }
           : false,
         applications: actor.creatorProfileId
           ? {
@@ -573,7 +625,8 @@ export class BriefsService {
       },
     });
     if (!access) throw new NotFoundException('Brief not found.');
-    const brandAccess = actor.isPlatformAdmin || actor.brandIds.includes(access.brandId);
+    const brandAccess =
+      actor.isPlatformAdmin || actor.brandIds.includes(access.brandId);
     const invited = Boolean(access.invitations && access.invitations.length);
     const applied = Boolean(access.applications && access.applications.length);
     const live = LIVE_STATUSES.includes(access.status);
@@ -620,7 +673,9 @@ export class BriefsService {
               ? { creatorProfileId: actor.creatorProfileId }
               : undefined,
           include: {
-            creator: { select: { id: true, displayName: true, marketplaceStatus: true } },
+            creator: {
+              select: { id: true, displayName: true, marketplaceStatus: true },
+            },
             offers: { orderBy: { createdAt: 'desc' } },
           },
           orderBy: { createdAt: 'desc' },
@@ -811,19 +866,31 @@ export class BriefsService {
       languages: creator?.languages ?? [],
       locationCountry: creator?.locationCountry,
       locationCity: creator?.locationCity,
-      channels: [...new Set((creator?.socialAccounts ?? []).map((account) => account.channel))],
+      channels: [
+        ...new Set(
+          (creator?.socialAccounts ?? []).map((account) => account.channel),
+        ),
+      ],
       followers: Math.max(
         0,
-        ...(creator?.socialAccounts ?? []).map((account) => account.snapshots[0]?.followers ?? 0),
+        ...(creator?.socialAccounts ?? []).map(
+          (account) => account.snapshots[0]?.followers ?? 0,
+        ),
       ),
-      typicalRateMin: creator?.typicalRateMin ? Number(creator.typicalRateMin) : null,
-      typicalRateMax: creator?.typicalRateMax ? Number(creator.typicalRateMax) : null,
+      typicalRateMin: creator?.typicalRateMin
+        ? Number(creator.typicalRateMin)
+        : null,
+      typicalRateMax: creator?.typicalRateMax
+        ? Number(creator.typicalRateMax)
+        : null,
     };
 
     const open = await this.prisma.brief.findMany({
       where: {
         status: { in: [BriefStatus.OPEN, BriefStatus.SELECTING] },
-        distribution: { in: [BriefDistribution.OPEN, BriefDistribution.HYBRID] },
+        distribution: {
+          in: [BriefDistribution.OPEN, BriefDistribution.HYBRID],
+        },
       },
       include: {
         brand: { select: { id: true, name: true } },
@@ -851,7 +918,8 @@ export class BriefsService {
       .sort(
         (a, b) =>
           b.score - a.score ||
-          (b.brief.publishedAt?.getTime() ?? 0) - (a.brief.publishedAt?.getTime() ?? 0),
+          (b.brief.publishedAt?.getTime() ?? 0) -
+            (a.brief.publishedAt?.getTime() ?? 0),
       )
       .slice(0, 50)
       .map((item) => ({
@@ -868,10 +936,14 @@ export class BriefsService {
     const creatorProfileId = input.creatorProfileId?.trim();
     const prospectId = input.prospectId?.trim();
     if (!creatorProfileId && !prospectId) {
-      throw new BadRequestException('Select a claimed creator or an unclaimed account.');
+      throw new BadRequestException(
+        'Select a claimed creator or an unclaimed account.',
+      );
     }
     if (creatorProfileId && prospectId) {
-      throw new BadRequestException('Invite either a claimed creator or an unclaimed account.');
+      throw new BadRequestException(
+        'Invite either a claimed creator or an unclaimed account.',
+      );
     }
 
     const brief = await this.prisma.brief.findUnique({
@@ -879,7 +951,11 @@ export class BriefsService {
       include: { brand: true },
     });
     if (!brief) throw new NotFoundException('Brief not found.');
-    await this.workspace.requireBrandPermission(userId, brief.brandId, 'briefs.manage');
+    await this.workspace.requireBrandPermission(
+      userId,
+      brief.brandId,
+      'briefs.manage',
+    );
     if (brief.status === BriefStatus.PAUSED) {
       throw new BadRequestException(
         'This brief was replaced and no longer takes invitations. Invite creators to the replacement.',
@@ -895,7 +971,12 @@ export class BriefsService {
         where: {
           briefId_creatorProfileId: { briefId, creatorProfileId },
         },
-        create: { briefId, creatorProfileId, message: input.message, status: 'SENT' },
+        create: {
+          briefId,
+          creatorProfileId,
+          message: input.message,
+          status: 'SENT',
+        },
         update: { message: input.message, status: 'SENT' },
       });
       await this.notifyInvitee(creator.userId, invite.id, brief, input.message);
@@ -907,7 +988,10 @@ export class BriefsService {
       where: { id: prospectId },
     });
     if (!prospect) throw new NotFoundException('Unclaimed account not found.');
-    if (prospect.status === ProspectStatus.CLAIMED && prospect.claimedProfileId) {
+    if (
+      prospect.status === ProspectStatus.CLAIMED &&
+      prospect.claimedProfileId
+    ) {
       return this.invite(userId, briefId, {
         creatorProfileId: prospect.claimedProfileId,
         message: input.message,
@@ -1081,7 +1165,9 @@ export class BriefsService {
     const summary = brief.description.replace(/\s+/g, ' ').trim().slice(0, 220);
     return [
       `${brief.brand.name} invited you to “${brief.title}”.`,
-      summary ? `${summary}${brief.description.trim().length > 220 ? '…' : ''}` : '',
+      summary
+        ? `${summary}${brief.description.trim().length > 220 ? '…' : ''}`
+        : '',
       message?.trim() || '',
     ]
       .filter(Boolean)
@@ -1112,7 +1198,9 @@ export class BriefsService {
       throw new NotFoundException('Invitation not found.');
     }
     if (invite.status !== 'SENT' && invite.status !== 'VIEWED') {
-      throw new BadRequestException('This invitation can no longer be declined.');
+      throw new BadRequestException(
+        'This invitation can no longer be declined.',
+      );
     }
     const declined = await this.prisma.briefInvitation.update({
       where: { id: invite.id },
@@ -1124,7 +1212,9 @@ export class BriefsService {
     });
     const [brief, creator] = await Promise.all([
       this.prisma.brief.findUniqueOrThrow({ where: { id: declined.briefId } }),
-      this.prisma.creatorProfile.findUnique({ where: { id: creatorProfileId } }),
+      this.prisma.creatorProfile.findUnique({
+        where: { id: creatorProfileId },
+      }),
     ]);
     await this.notifications.notifyBrand(brief.brandId, {
       type: 'invitation.declined',
@@ -1310,39 +1400,43 @@ export class BriefsService {
   }
 
   async closeBrief(userId: string, briefId: string) {
-  const brief = await this.prisma.brief.findUnique({
-    where: { id: briefId },
-  });
+    const brief = await this.prisma.brief.findUnique({
+      where: { id: briefId },
+    });
 
-  if (!brief) throw new NotFoundException('Brief not found.');
+    if (!brief) throw new NotFoundException('Brief not found.');
 
-  await this.workspace.requireBrandPermission(
-    userId,
-    brief.brandId,
-    'briefs.manage',
-  );
+    await this.workspace.requireBrandPermission(
+      userId,
+      brief.brandId,
+      'briefs.manage',
+    );
 
-  // Live briefs, and paused (replaced) originals, can be closed for good.
-  const closable: BriefStatus[] = [...LIVE_STATUSES, BriefStatus.PAUSED];
-  if (!closable.includes(brief.status)) {
-    throw new BadRequestException('This brief cannot be closed from its current status.');
+    // Live briefs, and paused (replaced) originals, can be closed for good.
+    const closable: BriefStatus[] = [...LIVE_STATUSES, BriefStatus.PAUSED];
+    if (!closable.includes(brief.status)) {
+      throw new BadRequestException(
+        'This brief cannot be closed from its current status.',
+      );
+    }
+
+    const closed = await this.prisma.brief.updateMany({
+      where: { id: briefId, status: { in: closable } },
+      data: { status: BriefStatus.CLOSED },
+    });
+    if (closed.count !== 1) {
+      throw new ConflictException(
+        'This brief changed at the same time. Reload and try again.',
+      );
+    }
+    const updated = await this.prisma.brief.findUniqueOrThrow({
+      where: { id: briefId },
+    });
+
+    await this.audit(userId, 'brief.close', 'Brief', briefId);
+
+    return this.presentBrief(updated);
   }
-
-  const closed = await this.prisma.brief.updateMany({
-    where: { id: briefId, status: { in: closable } },
-    data: { status: BriefStatus.CLOSED },
-  });
-  if (closed.count !== 1) {
-    throw new ConflictException('This brief changed at the same time. Reload and try again.');
-  }
-  const updated = await this.prisma.brief.findUniqueOrThrow({
-    where: { id: briefId },
-  });
-
-  await this.audit(userId, 'brief.close', 'Brief', briefId);
-
-  return this.presentBrief(updated);
-}
 
   presentBrief(brief: {
     id: string;
@@ -1446,15 +1540,21 @@ export class BriefsService {
     const rateMode = input.rateMode ?? 'FIXED_NON_NEGOTIABLE';
     if (rateMode === 'RANGE_NEGOTIABLE') {
       if (input.rateMin == null || input.rateMax == null) {
-        throw new BadRequestException('Negotiable ranges require a minimum and maximum rate.');
+        throw new BadRequestException(
+          'Negotiable ranges require a minimum and maximum rate.',
+        );
       }
       if (input.rateMin > input.rateMax) {
-        throw new BadRequestException('Minimum rate cannot exceed maximum rate.');
+        throw new BadRequestException(
+          'Minimum rate cannot exceed maximum rate.',
+        );
       }
       return;
     }
     if (input.rateAmount == null || input.rateAmount <= 0) {
-      throw new BadRequestException('This rate mode requires a positive amount.');
+      throw new BadRequestException(
+        'This rate mode requires a positive amount.',
+      );
     }
   }
 

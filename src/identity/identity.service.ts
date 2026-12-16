@@ -1,8 +1,10 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ConflictException,
   Injectable,
   UnauthorizedException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -21,8 +23,7 @@ const ACCESS_EXPIRES = `${ACCESS_SECONDS}s`;
 const REFRESH_DAYS = 7;
 const VERIFY_HOURS = 24;
 const RESET_HOURS = 1;
-const GENERIC_EMAIL_MESSAGE =
-  'If that email is registered, we sent a message.';
+const GENERIC_EMAIL_MESSAGE = 'If that email is registered, we sent a message.';
 
 @Injectable()
 export class IdentityService {
@@ -31,6 +32,7 @@ export class IdentityService {
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
     private readonly mail: MailService,
+    @Optional() private readonly posthog?: PosthogService,
   ) {}
 
   async register(input: {
@@ -187,6 +189,17 @@ export class IdentityService {
       await this.issueEmailVerification(user.id, user.email);
     }
 
+    const accountType = pendingInvite ? 'team_member' : input.accountType;
+    this.posthog?.capture(
+      user.id,
+      'user_signed_up',
+      { account_type: accountType, via_invite: Boolean(pendingInvite) },
+      {
+        set: { email: user.email, name: user.name, account_type: accountType },
+        setOnce: { signed_up_at: user.createdAt.toISOString() },
+      },
+    );
+
     return {
       ok: true,
       emailVerified: Boolean(pendingInvite),
@@ -203,9 +216,7 @@ export class IdentityService {
       throw new UnauthorizedException('Invalid email or password.');
     }
     if (user.status !== UserStatus.ACTIVE || !user.emailVerified) {
-      throw new UnauthorizedException(
-        'Verify your email before signing in.',
-      );
+      throw new UnauthorizedException('Verify your email before signing in.');
     }
 
     const valid = await compare(input.password, user.passwordHash);
@@ -213,7 +224,9 @@ export class IdentityService {
       throw new UnauthorizedException('Invalid email or password.');
     }
 
-    return this.issueSession(user.id, user.email);
+    const session = await this.issueSession(user.id, user.email);
+    this.posthog?.capture(user.id, 'user_logged_in', { method: 'password' });
+    return session;
   }
 
   async refresh(rawRefreshToken: string) {
@@ -275,7 +288,9 @@ export class IdentityService {
       }
     }
     if (!stored || stored.usedAt || stored.expiresAt < new Date()) {
-      throw new UnauthorizedException('That verification link is invalid or expired.');
+      throw new UnauthorizedException(
+        'That verification link is invalid or expired.',
+      );
     }
 
     await this.prisma.$transaction([
@@ -292,6 +307,14 @@ export class IdentityService {
       }),
     ]);
 
+    this.posthog?.capture(
+      stored.userId,
+      'email_verified',
+      {},
+      {
+        setOnce: { email_verified_at: new Date().toISOString() },
+      },
+    );
     return { ok: true, message: 'Email verified. You can now sign in.' };
   }
 
@@ -332,7 +355,11 @@ export class IdentityService {
     return { ok: true, message: GENERIC_EMAIL_MESSAGE };
   }
 
-  async resetPassword(input: { email: string; token: string; password: string }) {
+  async resetPassword(input: {
+    email: string;
+    token: string;
+    password: string;
+  }) {
     const email = input.email.toLowerCase().trim();
     const tokenHash = hashToken(input.token);
     const stored = await this.prisma.passwordResetToken.findUnique({
@@ -364,12 +391,20 @@ export class IdentityService {
       }),
     ]);
 
-    return { ok: true, message: 'Password updated. Sign in with your new password.' };
+    return {
+      ok: true,
+      message: 'Password updated. Sign in with your new password.',
+    };
   }
 
-  async changePassword(userId: string, input: { currentPassword: string; newPassword: string }) {
+  async changePassword(
+    userId: string,
+    input: { currentPassword: string; newPassword: string },
+  ) {
     if (input.currentPassword === input.newPassword) {
-      throw new BadRequestException('Choose a password you have not already used here.');
+      throw new BadRequestException(
+        'Choose a password you have not already used here.',
+      );
     }
     const user = await this.prisma.user.findUnique({
       where: { id: userId },

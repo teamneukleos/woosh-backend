@@ -1,8 +1,10 @@
+import { PosthogService } from '../posthog/posthog.service';
 import {
   BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { asNumber, normalizeHandle } from './handle';
@@ -14,7 +16,10 @@ import type { UpdateCreatorProfileDto } from './dto/update-profile.dto';
 
 @Injectable()
 export class CreatorProfileService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly posthog?: PosthogService,
+  ) {}
 
   async getMine(creatorProfileId: string) {
     await this.syncMarketplaceStatus(creatorProfileId);
@@ -22,7 +27,11 @@ export class CreatorProfileService {
     return this.presentOwn(profile);
   }
 
-  async updateMine(creatorProfileId: string, userId: string, input: UpdateCreatorProfileDto) {
+  async updateMine(
+    creatorProfileId: string,
+    userId: string,
+    input: UpdateCreatorProfileDto,
+  ) {
     await this.prisma.$transaction(async (tx) => {
       await tx.creatorProfile.update({
         where: { id: creatorProfileId },
@@ -87,6 +96,12 @@ export class CreatorProfileService {
         targetId: creatorProfileId,
       },
     });
+    this.posthog?.capture(
+      userId,
+      'creator_profile_published',
+      { creator_profile_id: creatorProfileId },
+      { setOnce: { creator_profile_published_at: new Date().toISOString() } },
+    );
     return presented;
   }
 
@@ -145,7 +160,11 @@ export class CreatorProfileService {
     }
   }
 
-  async createRate(creatorProfileId: string, userId: string, input: CreateRatePackageDto) {
+  async createRate(
+    creatorProfileId: string,
+    userId: string,
+    input: CreateRatePackageDto,
+  ) {
     const sortOrder = await this.prisma.creatorRatePackage.count({
       where: { creatorProfileId },
     });
@@ -176,7 +195,11 @@ export class CreatorProfileService {
     return this.getMine(creatorProfileId);
   }
 
-  async deleteRate(creatorProfileId: string, userId: string, ratePackageId: string) {
+  async deleteRate(
+    creatorProfileId: string,
+    userId: string,
+    ratePackageId: string,
+  ) {
     const rate = await this.prisma.creatorRatePackage.findFirst({
       where: { id: ratePackageId, creatorProfileId },
     });
@@ -194,7 +217,11 @@ export class CreatorProfileService {
     return this.getMine(creatorProfileId);
   }
 
-  async connectSocial(creatorProfileId: string, userId: string, input: ConnectSocialDto) {
+  async connectSocial(
+    creatorProfileId: string,
+    userId: string,
+    input: ConnectSocialDto,
+  ) {
     const handle =
       (input.handleHint ? normalizeHandle(input.handleHint) : '') ||
       `${input.channel.toLowerCase()}-pending-${creatorProfileId.slice(-6)}`;

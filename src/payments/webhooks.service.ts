@@ -25,7 +25,7 @@ export type PaystackWebhookPayload = {
     currency?: string;
     reason?: string;
     gateway_response?: string;
-    metadata?: { brandId?: string; purpose?: string };
+    metadata?: { brandId?: string; purpose?: string; actorUserId?: string };
     transfer_code?: string;
     customer?: { customer_code?: string; email?: string };
     authorization?: {
@@ -100,7 +100,9 @@ export class WebhooksService {
         processedAt: null,
         OR: [
           { processingStartedAt: null },
-          { processingStartedAt: { lt: new Date(Date.now() - 10 * 60 * 1000) } },
+          {
+            processingStartedAt: { lt: new Date(Date.now() - 10 * 60 * 1000) },
+          },
         ],
       },
       data: { processingStartedAt: new Date(), error: null },
@@ -134,18 +136,23 @@ export class WebhooksService {
 
   async replay(id: string, actorUserId: string) {
     await this.workspace.requirePlatformAdmin(actorUserId);
-    const event = await this.prisma.providerWebhookEvent.findUnique({ where: { id } });
+    const event = await this.prisma.providerWebhookEvent.findUnique({
+      where: { id },
+    });
     if (!event || event.provider !== 'paystack') {
       throw new NotFoundException('Paystack webhook event not found.');
     }
-    if (event.processedAt) throw new BadRequestException('Webhook was already processed.');
+    if (event.processedAt)
+      throw new BadRequestException('Webhook was already processed.');
     const claimed = await this.prisma.providerWebhookEvent.updateMany({
       where: {
         id: event.id,
         processedAt: null,
         OR: [
           { processingStartedAt: null },
-          { processingStartedAt: { lt: new Date(Date.now() - 10 * 60 * 1000) } },
+          {
+            processingStartedAt: { lt: new Date(Date.now() - 10 * 60 * 1000) },
+          },
         ],
       },
       data: { processingStartedAt: new Date(), error: null },
@@ -153,7 +160,10 @@ export class WebhooksService {
     if (claimed.count !== 1) {
       throw new BadRequestException('Webhook is already being processed.');
     }
-    await this.processStored(event.id, event.payload as unknown as PaystackWebhookPayload);
+    await this.processStored(
+      event.id,
+      event.payload as unknown as PaystackWebhookPayload,
+    );
     await this.prisma.auditEvent.create({
       data: {
         actorId: actorUserId,
@@ -171,14 +181,19 @@ export class WebhooksService {
       await this.processPayload(event);
       await this.prisma.providerWebhookEvent.update({
         where: { id },
-        data: { processedAt: new Date(), processingStartedAt: null, error: null },
+        data: {
+          processedAt: new Date(),
+          processingStartedAt: null,
+          error: null,
+        },
       });
     } catch (error) {
       await this.prisma.providerWebhookEvent.update({
         where: { id },
         data: {
           processingStartedAt: null,
-          error: error instanceof Error ? error.message.slice(0, 1_000) : 'Error',
+          error:
+            error instanceof Error ? error.message.slice(0, 1_000) : 'Error',
         },
       });
       throw error;
@@ -192,7 +207,8 @@ export class WebhooksService {
     ) {
       const customerCode = event.data.customer?.customer_code;
       const accountNumber =
-        event.data.dedicated_account?.account_number || event.data.account_number;
+        event.data.dedicated_account?.account_number ||
+        event.data.account_number;
       if (!customerCode || !accountNumber) {
         throw new BadRequestException('Incomplete dedicated account payload.');
       }
@@ -218,6 +234,10 @@ export class WebhooksService {
         reference,
         amountKobo: event.data.amount,
         brandId,
+        actorUserId:
+          typeof event.data.metadata?.actorUserId === 'string'
+            ? event.data.metadata.actorUserId
+            : undefined,
       });
     }
 
@@ -227,12 +247,14 @@ export class WebhooksService {
       event.event === 'transfer.reversed'
     ) {
       const reference = event.data.reference;
-      if (!reference) throw new BadRequestException('Missing transfer reference.');
+      if (!reference)
+        throw new BadRequestException('Missing transfer reference.');
       await this.payouts.completeFromWebhook({
         reference,
         success: event.event === 'transfer.success',
         reversed: event.event === 'transfer.reversed',
-        failureReason: event.data.reason || event.data.gateway_response || event.data.status,
+        failureReason:
+          event.data.reason || event.data.gateway_response || event.data.status,
         amountKobo: event.data.amount,
         currency: event.data.currency,
       });
