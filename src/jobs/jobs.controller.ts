@@ -5,6 +5,7 @@ import { SocialOAuthService } from '../creator/social-oauth.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PayoutService } from '../payments/payout.service';
 import { CreatorMediaService } from './creator-media.service';
+import { CreatorStrengthService } from './creator-strength.service';
 import { WorkRemindersService } from './work-reminders.service';
 
 @ApiTags('internal')
@@ -18,6 +19,7 @@ export class JobsController {
     private readonly notifications: NotificationsService,
     private readonly reminders: WorkRemindersService,
     private readonly creatorMedia: CreatorMediaService,
+    private readonly creatorStrength: CreatorStrengthService,
   ) {}
 
   @Post('social-metrics')
@@ -37,6 +39,16 @@ export class JobsController {
   })
   creatorMediaRefresh() {
     return this.creatorMedia.run();
+  }
+
+  @Post('creator-strength')
+  @ApiOperation({
+    summary: 'Recompute the Creator Strength Score for every creator',
+    description:
+      'Bearer WOOSH_CRON_SECRET. Daily. Ranks every Instagram creator with stored post data and saves strengthScore and its breakdown where they changed.',
+  })
+  creatorStrengthRefresh() {
+    return this.creatorStrength.run();
   }
 
   @Post('work-reminders')
