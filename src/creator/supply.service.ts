@@ -13,6 +13,7 @@ import { claimInviteMessage } from '../mail/templates';
 import { WorkspaceService } from '../organisation/workspace.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import type { StrengthBreakdown } from './strength-score';
+import { CREATOR_CATEGORIES } from '../common/taxonomy';
 import { PrismaService } from '../prisma/prisma.service';
 import type { CreateProspectDto } from './dto/create-prospect.dto';
 import type { DiscoveryQueryDto } from './dto/discovery-query.dto';
@@ -158,6 +159,146 @@ items.push(...claimedItems, ...prospectItems);
       total,
       page,
       pageSize,
+    };
+  }
+
+  /**
+   * A fresh sample for the public Hire page. Not the same top followers every time.
+   * A category draws from everyone in that category, then keeps at most ten.
+   */
+  async listPublicDiscovery(limit = 10, category?: string) {
+    const pageSize = Math.min(Math.max(limit, 1), 10);
+    const lane = category?.trim();
+    if (lane && !(CREATOR_CATEGORIES as readonly string[]).includes(lane)) {
+      throw new BadRequestException('Unknown creator category.');
+    }
+    const filters = lane ? { category: lane } : {};
+    const [claimedItems, prospectItems] = await Promise.all([
+      this.listClaimed(filters, undefined),
+      this.listProspects(filters, undefined),
+    ]);
+    const items = sampleCreators([...claimedItems, ...prospectItems], pageSize);
+    return {
+      items: items.map((item) => ({
+        ...item,
+        slug: publicCreatorSlug(item.handle, item.displayName),
+      })),
+      total: claimedItems.length + prospectItems.length,
+      page: 1,
+      pageSize,
+    };
+  }
+
+  async getPublicCreator(slug: string) {
+    const handle = publicCreatorSlug(slug, '');
+    if (!handle) throw new NotFoundException('Creator not found.');
+
+    const prospect = await this.prisma.creatorProspect.findFirst({
+      where: {
+        handle: { equals: handle, mode: 'insensitive' },
+        status: { in: [ProspectStatus.UNCLAIMED, ProspectStatus.CLAIM_PENDING] },
+        graphStatus: 'ok',
+      },
+      orderBy: { followerEstimate: 'desc' },
+    });
+    if (prospect) {
+      const presented = this.presentProspect(prospect);
+      return {
+        slug: prospect.handle.toLowerCase(),
+        id: presented.id,
+        type: presented.type,
+        displayName: presented.displayName,
+        bio: presented.biography,
+        avatarUrl: presented.avatarUrl,
+        website: presented.website,
+        locationCountry: presented.locationCountry,
+        locationCity: presented.locationCity,
+        categories: presented.categories,
+        languages: [] as string[],
+        verified: false,
+        socialAccounts: [
+          {
+            id: `${presented.id}:${presented.channel}`,
+            channel: presented.channel,
+            handle: presented.handle,
+            followers: presented.followers,
+          },
+        ],
+        posts: presented.recentPosts.map((post) => ({
+          id: post.id,
+          mediaType: post.mediaType,
+          imageUrl: post.imageUrl,
+          permalink: post.permalink,
+          likeCount: post.likeCount,
+          title: null as string | null,
+          description: null as string | null,
+          brandName: null as string | null,
+        })),
+      };
+    }
+
+    const profile = await this.prisma.creatorProfile.findFirst({
+      where: {
+        profileVisible: true,
+        marketplaceStatus: 'PUBLISHED',
+        socialAccounts: {
+          some: {
+            status: 'ACTIVE',
+            handle: { equals: handle, mode: 'insensitive' },
+          },
+        },
+      },
+      include: {
+        socialAccounts: {
+          where: { status: 'ACTIVE' },
+          include: {
+            snapshots: {
+              where: { source: { not: 'manual_unverified' } },
+              take: 1,
+              orderBy: { capturedAt: 'desc' },
+            },
+          },
+        },
+        portfolioItems: {
+          where: { status: 'APPROVED' },
+          orderBy: { sortOrder: 'asc' },
+        },
+      },
+    });
+    if (!profile) throw new NotFoundException('Creator not found.');
+    const primary =
+      profile.socialAccounts.find(
+        (account) => account.handle.toLowerCase() === handle,
+      ) ?? profile.socialAccounts[0];
+    return {
+      slug: (primary?.handle ?? handle).toLowerCase(),
+      id: profile.id,
+      type: 'claimed' as const,
+      displayName: profile.displayName,
+      bio: profile.bio,
+      avatarUrl: profile.avatarUrl,
+      website: profile.websiteUrl ?? null,
+      locationCountry: profile.locationCountry,
+      locationCity: profile.locationCity,
+      categories: profile.categories,
+      languages: profile.languages,
+      verified: Boolean(profile.verifiedAt),
+      socialAccounts: profile.socialAccounts.map((account) => ({
+        id: account.id,
+        channel: account.channel,
+        handle: account.handle,
+        followers: account.snapshots[0]?.followers ?? null,
+      })),
+      posts: profile.portfolioItems.map((item) => ({
+        id: item.id,
+        mediaType: item.mediaType,
+        imageUrl: item.url,
+        permalink: item.url,
+        likeCount: null as number | null,
+        title: item.title,
+        description: item.description,
+        brandName: item.brandName,
+      })),
     };
   }
 
@@ -1061,6 +1202,29 @@ function presentStrength(
   const value = breakdown as unknown as StrengthBreakdown;
   if (value.version !== 1) return null;
   return { ...value, score: score ?? null };
+}
+
+function sampleCreators<T>(items: T[], limit: number) {
+  const copy = items.slice();
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const current = copy[i];
+    copy[i] = copy[j] as T;
+    copy[j] = current as T;
+  }
+  return copy.slice(0, Math.min(limit, copy.length));
+}
+
+function publicCreatorSlug(handle: string | null | undefined, displayName: string) {
+  const fromHandle = handle?.trim().replace(/^@/, '').toLowerCase();
+  if (fromHandle) return fromHandle;
+  return displayName
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
 }
 
 function nonNegativeInt(value: number | null | undefined) {

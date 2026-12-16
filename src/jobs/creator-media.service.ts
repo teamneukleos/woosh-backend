@@ -28,12 +28,34 @@ export type CreatorMediaResult = {
   status: 'not_configured' | 'done' | 'rate_limited' | 'time_budget';
   due: number;
   refreshed: number;
+  /** Every creator Instagram gave no profile for (not found + retry soon). */
   graphErrors: number;
+  /** Of those, accounts Instagram says no longer exist as business/creator accounts. */
+  notFound: number;
+  /** Graph error counts by "code/subcode" (or "no_profile"), to see what failed. */
+  graphErrorCodes: Record<string, number>;
   imageErrors: number;
   imagesUploaded: number;
 };
 
 export class GraphTokenExpiredError extends Error {}
+
+/**
+ * Instagram's answer means the account itself can't be read: "Cannot find
+ * User" (110, subcode 2207013), or a reply with no profile and no error.
+ * Other errors may be temporary and are retried sooner.
+ */
+export function isAccountGone(body: {
+  error?: { code?: number; error_subcode?: number; message?: string };
+}) {
+  const error = body.error;
+  if (!error) return true;
+  return (
+    error.code === 110 ||
+    error.error_subcode === 2207013 ||
+    /cannot find user|cannot be found/i.test(error.message ?? '')
+  );
+}
 
 type Config = NonNullable<ReturnType<CreatorMediaService['config']>>;
 type DueProspect = {
@@ -83,6 +105,8 @@ export class CreatorMediaService {
       due: 0,
       refreshed: 0,
       graphErrors: 0,
+      notFound: 0,
+      graphErrorCodes: {},
       imageErrors: 0,
       imagesUploaded: 0,
     };
@@ -166,18 +190,42 @@ export class CreatorMediaService {
 
     const discovery = body.business_discovery;
     if (!discovery?.username) {
-      // Renamed, switched to a personal account, or deleted. Keep what we
-      // have, drop links that can no longer work, and try again next week.
+      const error = body.error;
+      const key = error
+        ? `${error.code ?? '?'}/${error.error_subcode ?? '-'}`
+        : 'no_profile';
       result.graphErrors += 1;
-      await this.prisma.creatorProspect.update({
-        where: { id: prospect.id },
-        data: {
-          graphFetchedAt: now,
-          avatarUrl: this.isHosted(prospect.avatarUrl, cfg.baseUrl)
-            ? prospect.avatarUrl
-            : null,
-        },
-      });
+      result.graphErrorCodes[key] = (result.graphErrorCodes[key] ?? 0) + 1;
+      this.logger.warn(
+        `creator-media: no profile for @${prospect.handle} (${key}${error?.message ? `: ${error.message.slice(0, 160)}` : ''})`,
+      );
+
+      if (isAccountGone(body)) {
+        // Renamed, switched to a personal account, or deleted. Keep what we
+        // have, drop links that can no longer work, and try again next week.
+        result.notFound += 1;
+        await this.prisma.creatorProspect.update({
+          where: { id: prospect.id },
+          data: {
+            graphFetchedAt: now,
+            avatarUrl: this.isHosted(prospect.avatarUrl, cfg.baseUrl)
+              ? prospect.avatarUrl
+              : null,
+          },
+        });
+      } else {
+        // Anything else may be Instagram's side (unknown/transient errors).
+        // Leave the creator as it is and come back in about a day, without
+        // putting it at the front of every hourly batch.
+        await this.prisma.creatorProspect.update({
+          where: { id: prospect.id },
+          data: {
+            graphFetchedAt: new Date(
+              now.getTime() - Math.max(cfg.refreshDays - 1, 0) * DAY_MS,
+            ),
+          },
+        });
+      }
       return 'ok';
     }
 
